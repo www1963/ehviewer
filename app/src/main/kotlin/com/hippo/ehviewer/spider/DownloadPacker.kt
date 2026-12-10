@@ -13,9 +13,11 @@ import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.archiveFile
 import com.hippo.ehviewer.download.downloadDir
+import com.hippo.ehviewer.spider.SpiderQueen.Companion.SPIDER_INFO_FILENAME
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import moe.tarsin.coroutines.runSuspendCatching
+import okio.Path
 
 /**
  * Outcome of packing a single download item.
@@ -72,6 +74,26 @@ object DownloadPacker {
     }
 
     /**
+     * How many pages this folder is supposed to hold, or null when no reliable source says.
+     *
+     * Two sources are consulted, most authoritative first:
+     * - `SpiderInfo.pages` (`.ehviewer`), written by the downloader and therefore the true page count
+     * - `ComicInfo.PageCount`, written when metadata was generated
+     *
+     * Returning null means "unknown", in which case packing proceeds: refusing to act on items with
+     * no metadata would leave old downloads permanently unpackable.
+     */
+    private fun expectedPageCount(dir: Path): Int? {
+        runSuspendCatching {
+            dir.find(SPIDER_INFO_FILENAME)?.let { readCompatFromPath(it)?.pages }
+        }.getOrNull()?.takeIf { it > 0 }?.let { return it }
+
+        return runSuspendCatching {
+            dir.find(COMIC_INFO_FILE)?.let { readComicInfo(it)?.pageCount }
+        }.getOrNull()?.takeIf { it > 0 }
+    }
+
+    /**
      * Packs one item. Returns [PackResult.Packed] only when the archive was verified and the source
      * images were deleted.
      *
@@ -88,6 +110,17 @@ object DownloadPacker {
 
         val images = dir.list().filter { it.name.matches(FileNameRegex) }
         if (images.isEmpty()) return@runSuspendCatching PackResult.Skipped
+
+        // Completeness gate: a folder can be missing pages (interrupted download, manual deletion)
+        // while still looking packable. Packing it would produce a truncated archive and, worse,
+        // delete the originals, so the expected page count must match what is actually on disk.
+        val expectedPages = expectedPageCount(dir)
+        if (expectedPages != null && images.size < expectedPages) {
+            logcat("DownloadPacker") {
+                "incomplete: $gid has ${images.size} of $expectedPages pages, leaving it alone"
+            }
+            return@runSuspendCatching PackResult.Skipped
+        }
 
         // DownloadInfo implements GalleryInfo, so it can be passed straight through.
         if (!SpiderDen(info, dirname).archiveExistingImages()) return@runSuspendCatching PackResult.Skipped
