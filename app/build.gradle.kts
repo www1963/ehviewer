@@ -74,10 +74,9 @@ android {
         buildConfigField("long", "COMMIT_TIME", commitTime)
         buildConfigField("String", "REPO_NAME", "\"$repoName\"")
         buildConfigField("String", "REPO_HOST", "\"$repoHost\"")
+        // ABI selection is driven by the splits block above; setting abiFilters as well
+        // is rejected when universal APKs are disabled.
         ndk {
-            if (isRelease) {
-                abiFilters.addAll(supportedAbis)
-            }
             debugSymbolLevel = "FULL"
         }
     }
