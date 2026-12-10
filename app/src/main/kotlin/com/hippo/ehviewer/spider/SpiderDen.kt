@@ -438,7 +438,7 @@ suspend fun verifyArchive(archive: Path, expectedImages: Int): Boolean = runCatc
         val entries = openArchive(pfd.fd, pfd.statSize, true)
         try {
             if (entries < expectedImages) {
-                logcat("verifyArchive: only $entries playable entries, expected at least $expectedImages for ${archive.name}")
+                logcat("verifyArchive") { "only $entries playable entries, expected at least $expectedImages for ${archive.name}" }
                 return@runCatching false
             }
             // Every entry the reader exposes must be a format it can decode.
@@ -447,8 +447,8 @@ suspend fun verifyArchive(archive: Path, expectedImages: Int): Boolean = runCatc
             closeArchive()
         }
     }
-}.getOrElse {
-    logcat(it)
+}.getOrElse { throwable ->
+    throwable.logcat()
     false
 }
 

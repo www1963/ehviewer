@@ -14,6 +14,7 @@ import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.archiveFile
 import com.hippo.ehviewer.download.downloadDir
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import moe.tarsin.coroutines.runSuspendCatching
 
 /**
@@ -36,20 +37,39 @@ sealed interface PackResult {
  */
 object DownloadPacker {
     /**
+     * Items are examined in parallel, but directory listings go through FUSE on Android and
+     * saturating it makes the whole phone sluggish; a modest bound keeps the scan responsive.
+     */
+    private const val SCAN_CONCURRENCY = 8
+
+    /**
      * Download items that could be packed: finished, on disk, without an existing archive, and
      * holding at least one image file.
      *
      * Reads [DownloadManager.downloadInfoList] rather than walking the download directory, so this
      * never touches folders the app did not create.
+     *
+     * Cost note: each surviving candidate needs one directory listing to separate loose images from
+     * an already-archived folder, and those listings dominate runtime on a large library (measured
+     * ~6 minutes over ~14k items). Filters are therefore applied cheapest-first — state, then a
+     * single archive probe — so only unarchived items are listed. [onProgress] receives
+     * (examined, total) so the caller can show that the scan is alive.
      */
-    suspend fun scan(): List<DownloadInfo> = DownloadManager.downloadInfoList.parMapNotNull { info ->
-        if (info.state != DownloadInfo.STATE_FINISH || info.dirname == null) return@parMapNotNull null
-        if (info.archiveFile != null) return@parMapNotNull null
-        val dir = info.downloadDir ?: return@parMapNotNull null
-        if (!dir.isDirectory) return@parMapNotNull null
-        runSuspendCatching {
-            dir.list().any { it.name.matches(FileNameRegex) }
-        }.getOrDefault(false).let { hasImages -> info.takeIf { hasImages } }
+    suspend fun scan(onProgress: suspend (Int, Int) -> Unit = { _, _ -> }): List<DownloadInfo> {
+        val candidates = DownloadManager.downloadInfoList
+        val total = candidates.size
+        val examined = AtomicInteger(0)
+        return candidates.parMapNotNull(concurrency = SCAN_CONCURRENCY) { info ->
+            // Called from several coroutines at once; the caller must make its sink thread-safe.
+            onProgress(examined.incrementAndGet(), total)
+            if (info.state != DownloadInfo.STATE_FINISH || info.dirname == null) return@parMapNotNull null
+            // One probe covers both "<gid>.cbz" and "<gid>.zip".
+            if (info.archiveFile != null) return@parMapNotNull null
+            val dir = info.downloadDir ?: return@parMapNotNull null
+            runSuspendCatching {
+                dir.isDirectory && dir.list().any { it.name.matches(FileNameRegex) }
+            }.getOrDefault(false).let { hasImages -> info.takeIf { hasImages } }
+        }
     }
 
     /**
@@ -75,17 +95,17 @@ object DownloadPacker {
 
         if (!verifyArchive(archive, images.size)) {
             // The archive is unusable; drop it so the item stays eligible for a later retry.
-            logcat("DownloadPacker: verification failed for $gid, discarding archive")
+            logcat("DownloadPacker") { "verification failed for $gid, discarding archive" }
             archive.delete()
             return@runSuspendCatching PackResult.Skipped
         }
 
         // Only now are the originals expendable. Keep .ehviewer (download bookkeeping) and the
         // thumbnail; delete just the page images that went into the archive.
-        images.forEach { path -> runCatching { path.delete() }.onFailure { logcat(it) } }
+        images.forEach { path -> runCatching { path.delete() }.onFailure { it.logcat() } }
         PackResult.Packed
-    }.getOrElse {
-        logcat(it)
+    }.getOrElse { throwable ->
+        throwable.logcat()
         PackResult.Skipped
     }
 

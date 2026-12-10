@@ -70,6 +70,7 @@ import com.hippo.ehviewer.spider.speedLevelToSpeed
 import com.hippo.ehviewer.ui.Screen
 import com.hippo.ehviewer.ui.keepNoMediaFileStatus
 import com.hippo.ehviewer.ui.main.NavigationIcon
+import com.hippo.ehviewer.ui.tools.LocalGlobalDialogState
 import com.hippo.ehviewer.ui.tools.awaitConfirmationOrCancel
 import com.hippo.ehviewer.ui.tools.observed
 import com.hippo.ehviewer.util.AppConfig
@@ -81,7 +82,10 @@ import com.ramcosta.composedestinations.annotation.Destination
 import com.ramcosta.composedestinations.annotation.RootGraph
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import moe.tarsin.coroutines.runSuspendCatching
 import moe.tarsin.snackbar
@@ -359,20 +363,24 @@ private val FINAL_CLEAR_REDUNDANCY_MSG = { cnt: Int -> if (cnt == 0) NO_REDUNDAN
  */
 @Composable
 private fun PackUncompressedPreference(launchSnackbar: (String) -> Unit) {
+    // Captured here because the work runs on an IO scope that has no CompositionLocal access.
+    val dialogState = LocalGlobalDialogState.current
     val scope = rememberCoroutineScope { Dispatchers.IO }
     // Snapshot-backed so the dialog and the worker coroutine can share it safely.
     var running by remember { mutableStateOf(false) }
     var done by remember { mutableIntStateOf(0) }
     var total by remember { mutableIntStateOf(0) }
     var currentName by remember { mutableStateOf("") }
+    var scanning by remember { mutableStateOf(false) }
     val cancelled = remember { AtomicBoolean(false) }
 
-    if (running) {
+    if (running || scanning) {
         DeterminateProgressDialog(
             current = done,
             total = total,
             message = currentName,
-            onCancel = { cancelled.set(true) },
+            // Scanning cannot be stopped mid-flight, so only the packing phase offers a stop button.
+            onCancel = if (running) ({ cancelled.set(true) }) else null,
         )
     }
 
@@ -380,19 +388,47 @@ private fun PackUncompressedPreference(launchSnackbar: (String) -> Unit) {
         title = stringResource(id = R.string.settings_download_pack_uncompressed),
         summary = stringResource(id = R.string.settings_download_pack_uncompressed_summary),
     ) {
-        if (running) return@Preference
+        if (running || scanning) return@Preference
         scope.launch {
             runSuspendCatching {
-                val items = DownloadPacker.scan()
+                // Scanning walks thousands of directories and can take minutes; report progress so
+                // the dialog never looks frozen.
+                scanning = true
+                // scan() calls this from several coroutines, so mutate ordinary atomics here and
+                // let the UI poll them; touching Compose state concurrently would be unsafe.
+                val scannedCount = AtomicInteger(0)
+                val candidateCount = AtomicInteger(0)
+                val poller = launch {
+                    while (isActive) {
+                        done = scannedCount.get()
+                        total = candidateCount.get()
+                        delay(200)
+                    }
+                }
+                val items = try {
+                    DownloadPacker.scan { scanned, candidates ->
+                        scannedCount.set(scanned)
+                        candidateCount.set(candidates)
+                    }
+                } finally {
+                    poller.cancel()
+                    scanning = false
+                }
+                done = 0
+                currentName = ""
                 if (items.isEmpty()) {
+                    total = 0
                     launchSnackbar(appCtx.getString(R.string.settings_download_pack_uncompressed_no_items))
                     return@runSuspendCatching
                 }
-                awaitConfirmationOrCancel(title = R.string.settings_download_pack_uncompressed) {
-                    Text(
-                        text = appCtx.getString(R.string.settings_download_pack_uncompressed_confirm, items.size),
-                        modifier = Modifier.padding(vertical = 8.dp),
-                    )
+                total = items.size
+                with(dialogState) {
+                    awaitConfirmationOrCancel(title = R.string.settings_download_pack_uncompressed) {
+                        Text(
+                            text = appCtx.getString(R.string.settings_download_pack_uncompressed_confirm, items.size),
+                            modifier = Modifier.padding(vertical = 8.dp),
+                        )
+                    }
                 }
 
                 cancelled.set(false)
