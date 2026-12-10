@@ -126,6 +126,7 @@ import com.hippo.ehviewer.client.data.ListUrlBuilder
 import com.hippo.ehviewer.client.parser.GalleryDetailUrlParser
 import com.hippo.ehviewer.client.parser.GalleryPageUrlParser
 import com.hippo.ehviewer.collectAsState
+import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.DownloadService
 import com.hippo.ehviewer.download.downloadLocation
 import com.hippo.ehviewer.ui.destinations.DownloadScreenDestination
@@ -177,7 +178,7 @@ private val navItems = arrayOf<Triple<Direction, Int, ImageVector>>(
     Triple(ToplistScreenDestination, R.string.toplist, Icons.Default.FormatListNumbered),
     Triple(FavouritesScreenDestination, R.string.favourite, Icons.Default.Favorite),
     Triple(HistoryScreenDestination, R.string.history, Icons.Default.History),
-    Triple(DownloadsScreenDestination(), R.string.downloads, Icons.Default.Download),
+    Triple(DownloadsScreenDestination, R.string.downloads, Icons.Default.Download),
     Triple(SettingsScreenDestination, R.string.settings, Icons.Default.Settings),
 )
 
@@ -316,15 +317,13 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                         DownloadService.ACTION_START_DOWNLOADSCENE -> {
-                            val args = intent.getBundleExtra(DownloadService.ACTION_START_DOWNLOADSCENE_ARGS)!!
-                            if (args.getString(DownloadService.KEY_ACTION) == DownloadService.ACTION_CLEAR_DOWNLOAD_SERVICE) {
-                                DownloadService.clear()
-                            }
-                            val gid = args.getLong(DownloadService.KEY_GID, -1L)
-                            navigator.navigate(DownloadsScreenDestination(gid)) {
-                                popUpTo(navItems.first().first) {
-                                    inclusive = false
-                                }
+                            // MainActivity is exported, so this intent is reachable by any app. Treat the
+                            // bundle as untrusted: a missing payload just means "open downloads", and a
+                            // bogus gid is harmless because the screen verifies the row exists.
+                            val args = intent.getBundleExtra(DownloadService.ACTION_START_DOWNLOADSCENE_ARGS)
+                            args?.getLong(DownloadService.KEY_GID, -1L)?.takeIf { it != -1L }?.let(DownloadManager::requestScrollTo)
+                            navigator.navigate(DownloadsScreenDestination) {
+                                launchSingleTop = true
                             }
                         }
                     }
@@ -435,9 +434,7 @@ class MainActivity : AppCompatActivity() {
                                             label = {
                                                 Text(text = stringResource(id = stringId))
                                             },
-                                            // Downloads carries a nav argument, so it is a Direction rather than
-                                            // the destination spec itself; compare base routes instead of identity.
-                                            selected = currentDestination?.route?.substringBefore('?') == direction.route.substringBefore('?'),
+                                            selected = currentDestination === direction,
                                             onClick = {
                                                 navigator.navigate(direction)
                                                 closeDrawer()
@@ -476,7 +473,7 @@ class MainActivity : AppCompatActivity() {
                                     val start = when {
                                         needSignIn -> SignInScreenDestination
                                         hasNetwork -> navItems[launchPage].first
-                                        else -> DownloadsScreenDestination()
+                                        else -> DownloadsScreenDestination
                                     }
                                     DestinationsNavHost(
                                         navGraph = NavGraphs.root,

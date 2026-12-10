@@ -140,13 +140,17 @@ import com.ramcosta.composedestinations.navigation.DestinationsNavigator
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import moe.tarsin.navigate
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 
+/** How long to wait for a filter reset before giving up on scrolling to a requested gallery. */
+private const val RESET_FILTER_TIMEOUT_MS = 2_000L
+
 @Destination<RootGraph>
 @Composable
-fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator, scrollToGid: Long = -1L) = Screen(navigator) {
+fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = Screen(navigator) {
     var gridView by Settings.gridView.asMutableState()
     var sortMode by Settings.downloadSortMode.asMutableState()
     val filterMode by Settings.downloadFilterMode.collectAsState { DownloadsFilterMode.from(it) }
@@ -233,24 +237,39 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator, sc
     val listState = rememberLazyListState()
     val gridState = rememberLazyStaggeredGridState()
 
-    LaunchedEffect(scrollToGid) {
-        if (scrollToGid == -1L) return@LaunchedEffect
-        snapshotFlow { isLoading }.first { !it }
-        delay(300)
-        val index = list.indexOfFirst { it.gid == scrollToGid }
-        if (index >= 0) {
-            if (gridView) {
-                gridState.animateScrollToItem(index)
-            } else {
-                listState.animateScrollToItem(index)
-            }
-        }
-    }
-
     fun switchLabel(label: String?) {
         Settings.recentDownloadLabel.value = label
         filterState = filterState.copy(label = label)
         fabHidden = false
+    }
+
+    LaunchedEffect(Unit) {
+        // Collected as an event rather than read from a nav argument so it survives the moment
+        // between the notification tap and this screen becoming active, without entering the
+        // back stack.
+        DownloadManager.scrollRequests.collect { gid ->
+            snapshotFlow { isLoading }.first { !it }
+            // The target may be hidden by the current label/keyword filter, in which case scrolling
+            // would silently do nothing. Clear the filters, then wait for the row to actually show
+            // up (the filtered list is rebuilt asynchronously) instead of assuming a fixed delay.
+            var index = list.indexOfFirst { it.gid == gid }
+            if (index < 0) {
+                // Reset every filter dimension, not just the label: a keyword or state filter hides
+                // the row just as effectively.
+                switchLabel(null)
+                filterState = filterState.copy(state = -1, keyword = "")
+                withTimeoutOrNull(RESET_FILTER_TIMEOUT_MS) {
+                    snapshotFlow { list.indexOfFirst { it.gid == gid } }.first { it >= 0 }
+                }?.let { index = it }
+            }
+            if (index >= 0) {
+                if (gridView) {
+                    gridState.animateScrollToItem(index)
+                } else {
+                    listState.animateScrollToItem(index)
+                }
+            }
+        }
     }
 
     LaunchedEffect(filterState) {

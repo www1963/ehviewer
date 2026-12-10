@@ -150,27 +150,36 @@ class DownloadService :
         val clearIntent = Intent(this, DownloadService::class.java)
         clearIntent.action = ACTION_CLEAR
         val piClear = PendingIntent.getService(this, 0, clearIntent, PendingIntent.FLAG_IMMUTABLE)
-        val bundle = Bundle()
-        bundle.putString(KEY_ACTION, ACTION_CLEAR_DOWNLOAD_SERVICE)
-        val activityIntent = Intent(this, MainActivity::class.java)
-        activityIntent.action = ACTION_START_DOWNLOADSCENE
-        activityIntent.putExtra(ACTION_START_DOWNLOADSCENE_ARGS, bundle)
-        val piActivity = PendingIntent.getActivity(
-            this,
-            0,
-            activityIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
         val builder = NotificationCompat.Builder(applicationContext, channelId)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle(getString(R.string.stat_download_done_title))
             .setDeleteIntent(piClear)
             .setOngoing(false)
             .setAutoCancel(true)
-            .setContentIntent(piActivity)
         return NotificationHandler(this, notifyManager, builder, ID_DOWNLOADED)
             .apply { launch { run() } }
     }
+
+    /**
+     * Points the "download finished" notification at the most recently finished gallery, so tapping
+     * it can scroll the downloads list to that row. Rebuilt per update because the target changes,
+     * and a different requestCode is used than for the in-progress notification so the two
+     * PendingIntents never collide.
+     */
+    private fun downloadedContentIntent(gid: Long) = PendingIntent.getActivity(
+        this,
+        ID_DOWNLOADED,
+        Intent(this, MainActivity::class.java).apply {
+            action = ACTION_START_DOWNLOADSCENE
+            putExtra(
+                ACTION_START_DOWNLOADSCENE_ARGS,
+                // Only the target gallery: clearing the finished-notification state is handled by
+                // ACTION_CLEAR on the notification's deleteIntent, so it does not belong here.
+                Bundle().apply { putLong(KEY_GID, gid) },
+            )
+        },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
 
     private fun initFatalNotification(): NotificationHandler {
         val builder = NotificationCompat.Builder(applicationContext, channelId)
@@ -205,7 +214,7 @@ class DownloadService :
         activityIntent.putExtra(ACTION_START_DOWNLOADSCENE_ARGS, bundle)
         val piActivity = PendingIntent.getActivity(
             this,
-            0,
+            ID_DOWNLOADING,
             activityIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -334,6 +343,7 @@ class DownloadService :
                 .setStyle(style)
                 .setWhen(System.currentTimeMillis())
                 .setNumber(sDownloadedCount)
+                .setContentIntent(downloadedContentIntent(gid))
             show()
         }
         checkStopSelf()
@@ -411,8 +421,6 @@ class DownloadService :
         const val KEY_LABEL = "label"
         const val KEY_GID = "gid"
         const val KEY_GID_LIST = "gid_list"
-        const val KEY_ACTION = "action"
-        const val ACTION_CLEAR_DOWNLOAD_SERVICE = "clear_download_service"
         private const val ID_DOWNLOADING = 1
         private const val ID_DOWNLOADED = 2
         private const val ID_FATAL = 3
