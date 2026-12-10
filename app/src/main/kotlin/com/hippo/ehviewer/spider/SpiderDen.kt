@@ -335,7 +335,17 @@ class SpiderDen(val info: GalleryInfo) {
             resourceScope {
                 val comicInfo = (dir / COMIC_INFO_FILE).takeIf { it.exists() }
                 // File descriptors stay open for the whole scope, i.e. until archiveFdBatch returns.
-                val imageFds = images.map { image -> closeable { image.openFileDescriptor("r") }.fd to image.name }
+                // A zero-byte page means a download wrote nothing; packing it would silently bake a
+                // corrupt page into the archive, so bail out here where the size is already known.
+                val imageFds = images.map { image ->
+                    val pfd = closeable { image.openFileDescriptor("r") }
+                    // A directory entry whose descriptor reports 0 bytes cannot be a real page.
+                    if (pfd.statSize <= 0) {
+                        logcat("archiveExistingImages") { "zero-byte page ${image.name} in $archiveName, aborting" }
+                    }
+                    require(pfd.statSize > 0) { "zero-byte image: ${image.name}" }
+                    pfd.fd to image.name
+                }
                 val entries = if (comicInfo != null) {
                     imageFds + (closeable { comicInfo.openFileDescriptor("r") }.fd to COMIC_INFO_FILE)
                 } else {
