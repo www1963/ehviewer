@@ -36,8 +36,8 @@ private const val GITHUB_API = "https://api.github.com/repos/${BuildConfig.REPO_
 /** The repo is hosted on GitHub when the remote it was built from is github.com. */
 private val isGitHub = BuildConfig.REPO_HOST == "github.com"
 
-/** Matches the `Commit: <sha>` line that the CI workflow writes into the ci-build release body. */
-private val ciCommitRegex = Regex("""(?m)^\s*Commit:\s*([0-9a-f]{7,40})""")
+/** Matches `Commit: <sha>` (current CI body) and the older `Automated CI build from commit <sha>` wording. */
+private val ciCommitRegex = Regex("""(?m)(?:Commit:|from commit)\s+([0-9a-f]{7,40})""")
 
 object AppUpdater {
     suspend fun checkForUpdate(forceCheck: Boolean = false): EhRelease? {
