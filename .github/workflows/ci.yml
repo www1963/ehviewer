@@ -1,15 +1,11 @@
 name: CI
 
+# Manual only: start it from the Actions tab. A full build takes ~40 minutes per run, so it
+# is not worth rebuilding on every push.
 on:
-  push:
-    branches:
-      # '**' also matches branch names containing '/', unlike '*'
-      - '**'
-  pull_request:
   workflow_dispatch:
 
-# One run per branch: a new push cancels the in-flight build instead of queueing another
-# 40-minute job behind it.
+# If a build is already running for this branch, a newly started one replaces it.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -140,9 +136,6 @@ jobs:
           path: app/build/outputs/native-debug-symbols/defaultRelease/native-debug-symbols.zip
 
       - name: Upload to CI Release
-        # Skip on pull_request: fork PRs have no write token, and this release is the
-        # endpoint the in-app updater polls, so it should only ever come from our own pushes.
-        if: github.event_name != 'pull_request'
         uses: ncipollo/release-action@v1
         with:
           allowUpdates: true
