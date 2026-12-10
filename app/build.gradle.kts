@@ -47,9 +47,14 @@ android {
         commandLine = "git log -1 --format=%ct".split(' ')
     }.standardOutput.asText.get().trim()
 
-    val repoName = providers.exec {
+    val repoUrl = providers.exec {
         commandLine = "git remote get-url origin".split(' ')
-    }.standardOutput.asText.get().trim().removeSuffix(".git").removePrefix("https://codeberg.org/")
+    }.standardOutput.asText.get().trim()
+
+    val repoHost = Regex("""^(?:[a-z]+://)?(?:[^@/]+@)?([^/:]+)[/:]""").find(repoUrl)?.groupValues?.get(1) ?: "github.com"
+
+    // "owner/repo" out of https://host/owner/repo.git or git@host:owner/repo.git
+    val repoName = repoUrl.removeSuffix(".git").split('/', ':').takeLast(2).joinToString("/")
 
     val snapshot = !hasProperty("release")
 
@@ -66,6 +71,7 @@ android {
         buildConfigField("String", "COMMIT_SHA", "\"$commitSha\"")
         buildConfigField("long", "COMMIT_TIME", commitTime)
         buildConfigField("String", "REPO_NAME", "\"$repoName\"")
+        buildConfigField("String", "REPO_HOST", "\"$repoHost\"")
         ndk {
             if (isRelease) {
                 abiFilters.addAll(supportedAbis)
