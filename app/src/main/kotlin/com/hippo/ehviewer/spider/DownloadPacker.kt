@@ -1,0 +1,115 @@
+package com.hippo.ehviewer.spider
+
+import arrow.fx.coroutines.parMapNotNull
+import com.ehviewer.core.database.model.DownloadInfo
+import com.ehviewer.core.files.delete
+import com.ehviewer.core.files.exists
+import com.ehviewer.core.files.find
+import com.ehviewer.core.files.isDirectory
+import com.ehviewer.core.files.list
+import com.ehviewer.core.model.GalleryInfo
+import com.ehviewer.core.util.logcat
+import com.hippo.ehviewer.client.EhUtils
+import com.hippo.ehviewer.download.DownloadManager
+import com.hippo.ehviewer.download.archiveFile
+import com.hippo.ehviewer.download.downloadDir
+import java.util.concurrent.atomic.AtomicBoolean
+import moe.tarsin.coroutines.runSuspendCatching
+
+/**
+ * Outcome of packing a single download item.
+ */
+sealed interface PackResult {
+    /** A new archive was written, verified, and the loose images were removed. */
+    data object Packed : PackResult
+
+    /** Nothing to do: already archived, or the folder holds no packable images. */
+    data object Skipped : PackResult
+}
+
+/**
+ * Batch-converts loose-image download folders into CBZ archives.
+ *
+ * Each item is handled independently and in three steps: pack to `<gid>.cbz`, verify the archive
+ * with the app's own reader ([verifyArchive]), and only then delete the images it contains. A
+ * failure in any step leaves the previous state untouched, so the operation is always resumable.
+ */
+object DownloadPacker {
+    /**
+     * Download items that could be packed: finished, on disk, without an existing archive, and
+     * holding at least one image file.
+     *
+     * Reads [DownloadManager.downloadInfoList] rather than walking the download directory, so this
+     * never touches folders the app did not create.
+     */
+    suspend fun scan(): List<DownloadInfo> = DownloadManager.downloadInfoList.parMapNotNull { info ->
+        if (info.state != DownloadInfo.STATE_FINISH || info.dirname == null) return@parMapNotNull null
+        if (info.archiveFile != null) return@parMapNotNull null
+        val dir = info.downloadDir ?: return@parMapNotNull null
+        if (!dir.isDirectory) return@parMapNotNull null
+        runSuspendCatching {
+            dir.list().any { it.name.matches(FileNameRegex) }
+        }.getOrDefault(false).let { hasImages -> info.takeIf { hasImages } }
+    }
+
+    /**
+     * Packs one item. Returns [PackResult.Packed] only when the archive was verified and the source
+     * images were deleted.
+     *
+     * Never throws: any failure is logged and reported as [PackResult.Skipped] so a single bad item
+     * cannot abort the batch.
+     */
+    suspend fun packOne(info: DownloadInfo): PackResult = runSuspendCatching {
+        val dirname = info.dirname ?: return@runSuspendCatching PackResult.Skipped
+        val dir = info.downloadDir?.takeIf { it.isDirectory } ?: return@runSuspendCatching PackResult.Skipped
+        val gid = info.gid
+        if (dir.find("$gid.zip") != null) return@runSuspendCatching PackResult.Skipped
+        val archive = dir.find("$gid.cbz") ?: dir / "$gid.cbz"
+        if (archive.exists()) return@runSuspendCatching PackResult.Skipped
+
+        val images = dir.list().filter { it.name.matches(FileNameRegex) }
+        if (images.isEmpty()) return@runSuspendCatching PackResult.Skipped
+
+        // DownloadInfo implements GalleryInfo, so it can be passed straight through.
+        if (!SpiderDen(info, dirname).archiveExistingImages()) return@runSuspendCatching PackResult.Skipped
+
+        if (!verifyArchive(archive, images.size)) {
+            // The archive is unusable; drop it so the item stays eligible for a later retry.
+            logcat("DownloadPacker: verification failed for $gid, discarding archive")
+            archive.delete()
+            return@runSuspendCatching PackResult.Skipped
+        }
+
+        // Only now are the originals expendable. Keep .ehviewer (download bookkeeping) and the
+        // thumbnail; delete just the page images that went into the archive.
+        images.forEach { path -> runCatching { path.delete() }.onFailure { logcat(it) } }
+        PackResult.Packed
+    }.getOrElse {
+        logcat(it)
+        PackResult.Skipped
+    }
+
+    /**
+     * Packs [items] one at a time, stopping at the next item boundary once [cancelled] is set.
+     *
+     * Progress is reported through [onProgress] as (finished, current item name). Packing a single
+     * item is never interrupted, so cancellation cannot leave a half-written archive behind.
+     */
+    suspend fun packAll(
+        items: List<DownloadInfo>,
+        cancelled: AtomicBoolean,
+        onProgress: suspend (Int, String) -> Unit,
+    ): Int {
+        var packed = 0
+        items.forEachIndexed { index, info ->
+            if (cancelled.get()) return packed
+            onProgress(index, info.galleryInfo.getSuitableTitleForPacking())
+            if (packOne(info) == PackResult.Packed) packed++
+        }
+        onProgress(items.size, "")
+        return packed
+    }
+    private fun GalleryInfo.getSuitableTitleForPacking(): String = runCatching {
+        EhUtils.getSuitableTitle(this)
+    }.getOrDefault(gid.toString())
+}

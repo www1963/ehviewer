@@ -22,6 +22,10 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -56,6 +60,7 @@ import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.downloadDir
 import com.hippo.ehviewer.download.downloadLocation
 import com.hippo.ehviewer.spider.COMIC_INFO_FILE
+import com.hippo.ehviewer.spider.DownloadPacker
 import com.hippo.ehviewer.spider.MIN_SPEED_LEVEL
 import com.hippo.ehviewer.spider.SpiderDen
 import com.hippo.ehviewer.spider.SpiderQueen.Companion.SPIDER_INFO_FILENAME
@@ -68,12 +73,16 @@ import com.hippo.ehviewer.ui.main.NavigationIcon
 import com.hippo.ehviewer.ui.tools.awaitConfirmationOrCancel
 import com.hippo.ehviewer.ui.tools.observed
 import com.hippo.ehviewer.util.AppConfig
+import com.hippo.ehviewer.util.DeterminateProgressDialog
 import com.hippo.ehviewer.util.displayPath
 import com.hippo.ehviewer.util.displayString
 import com.hippo.ehviewer.util.requestPermission
 import com.ramcosta.composedestinations.annotation.Destination
 import com.ramcosta.composedestinations.annotation.RootGraph
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import moe.tarsin.coroutines.runSuspendCatching
 import moe.tarsin.snackbar
 import moe.tarsin.string
@@ -301,6 +310,7 @@ fun AnimatedVisibilityScope.DownloadScreen(navigator: DestinationsNavigator) = S
                     launchSnackbar(restoreFailed)
                 }
             }
+            PackUncompressedPreference(launchSnackbar = ::launchSnackbar)
             WorkPreference(
                 title = stringResource(id = R.string.settings_download_clean_redundancy),
                 summary = stringResource(id = R.string.settings_download_clean_redundancy_summary),
@@ -342,3 +352,68 @@ private val RESTORE_COUNT_MSG = { cnt: Int -> if (cnt == 0) RESTORE_NOT_FOUND el
 private val NO_REDUNDANCY = appCtx.getString(R.string.settings_download_clean_redundancy_no_redundancy)
 private val CLEAR_REDUNDANCY_DONE = { cnt: Int -> appCtx.getString(R.string.settings_download_clean_redundancy_done, cnt) }
 private val FINAL_CLEAR_REDUNDANCY_MSG = { cnt: Int -> if (cnt == 0) NO_REDUNDANCY else CLEAR_REDUNDANCY_DONE(cnt) }
+
+/**
+ * Entry point for the batch CBZ conversion. Unlike [WorkPreference] this owns its dialog so the
+ * operation can report a determinate progress bar and be stopped at an item boundary.
+ */
+@Composable
+private fun PackUncompressedPreference(launchSnackbar: (String) -> Unit) {
+    val scope = rememberCoroutineScope { Dispatchers.IO }
+    // Snapshot-backed so the dialog and the worker coroutine can share it safely.
+    var running by remember { mutableStateOf(false) }
+    var done by remember { mutableIntStateOf(0) }
+    var total by remember { mutableIntStateOf(0) }
+    var currentName by remember { mutableStateOf("") }
+    val cancelled = remember { AtomicBoolean(false) }
+
+    if (running) {
+        DeterminateProgressDialog(
+            current = done,
+            total = total,
+            message = currentName,
+            onCancel = { cancelled.set(true) },
+        )
+    }
+
+    Preference(
+        title = stringResource(id = R.string.settings_download_pack_uncompressed),
+        summary = stringResource(id = R.string.settings_download_pack_uncompressed_summary),
+    ) {
+        if (running) return@Preference
+        scope.launch {
+            runSuspendCatching {
+                val items = DownloadPacker.scan()
+                if (items.isEmpty()) {
+                    launchSnackbar(appCtx.getString(R.string.settings_download_pack_uncompressed_no_items))
+                    return@runSuspendCatching
+                }
+                awaitConfirmationOrCancel(title = R.string.settings_download_pack_uncompressed) {
+                    Text(
+                        text = appCtx.getString(R.string.settings_download_pack_uncompressed_confirm, items.size),
+                        modifier = Modifier.padding(vertical = 8.dp),
+                    )
+                }
+
+                cancelled.set(false)
+                running = true
+                val packed = try {
+                    DownloadPacker.packAll(items, cancelled) { index, name ->
+                        done = index
+                        currentName = name
+                    }
+                } finally {
+                    running = false
+                }
+                total = items.size
+                launchSnackbar(
+                    if (cancelled.get()) {
+                        appCtx.getString(R.string.settings_download_pack_uncompressed_cancelled, packed, items.size)
+                    } else {
+                        appCtx.getString(R.string.settings_download_pack_uncompressed_done, packed, items.size - packed, 0)
+                    },
+                )
+            }.onFailure { logcat(it) }
+        }
+    }
+}
