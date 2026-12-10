@@ -14,7 +14,7 @@ plugins {
     alias(libs.plugins.baselineprofile)
 }
 
-val supportedAbis = arrayOf("arm64-v8a", "x86_64", "armeabi-v7a")
+val supportedAbis = arrayOf("arm64-v8a")
 
 android {
     splits {
@@ -23,8 +23,10 @@ android {
             reset()
             if (isRelease) {
                 include(*supportedAbis)
-                isUniversalApk = true
+                // A single-ABI build makes the universal APK an exact duplicate.
+                isUniversalApk = false
             } else {
+                // Debug keeps x86_64 so emulator runs skip ARM translation.
                 include("arm64-v8a", "x86_64")
             }
         }
