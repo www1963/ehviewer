@@ -43,17 +43,18 @@ object DownloadPacker {
     private const val SCAN_CONCURRENCY = 8
 
     /**
-     * Download items that could be packed: finished, on disk, without an existing archive, and
-     * holding at least one image file.
+     * Download items that could be packed: finished, on disk, and without an existing archive.
      *
      * Reads [DownloadManager.downloadInfoList] rather than walking the download directory, so this
      * never touches folders the app did not create.
      *
-     * Cost note: each surviving candidate needs one directory listing to separate loose images from
-     * an already-archived folder, and those listings dominate runtime on a large library (measured
-     * ~6 minutes over ~14k items). Filters are therefore applied cheapest-first — state, then a
-     * single archive probe — so only unarchived items are listed. [onProgress] receives
-     * (examined, total) so the caller can show that the scan is alive.
+     * Cost: only `stat` calls — one directory check plus one archive probe per candidate, both on
+     * paths derived from the known gid. Deliberately no `list()` here: enumerating a folder's entries
+     * costs far more than a lookup and would dominate the scan on a large library. Whether a folder
+     * actually holds loose images is decided during packing, where the listing is unavoidable
+     * anyway; an empty folder simply reports [PackResult.Skipped].
+     *
+     * [onProgress] receives (examined, total) so the caller can show that the scan is alive.
      */
     suspend fun scan(onProgress: suspend (Int, Int) -> Unit = { _, _ -> }): List<DownloadInfo> {
         val candidates = DownloadManager.downloadInfoList
@@ -66,9 +67,7 @@ object DownloadPacker {
             // One probe covers both "<gid>.cbz" and "<gid>.zip".
             if (info.archiveFile != null) return@parMapNotNull null
             val dir = info.downloadDir ?: return@parMapNotNull null
-            runSuspendCatching {
-                dir.isDirectory && dir.list().any { it.name.matches(FileNameRegex) }
-            }.getOrDefault(false).let { hasImages -> info.takeIf { hasImages } }
+            runSuspendCatching { dir.isDirectory }.getOrDefault(false).let { exists -> info.takeIf { exists } }
         }
     }
 
@@ -102,10 +101,10 @@ object DownloadPacker {
 
         // Only now are the originals expendable. Keep .ehviewer (download bookkeeping) and the
         // thumbnail; delete just the page images that went into the archive.
-        images.forEach { path -> runCatching { path.delete() }.onFailure { it.logcat() } }
+        images.forEach { path -> runCatching { path.delete() }.onFailure { e -> logcat("DownloadPacker", e) } }
         PackResult.Packed
     }.getOrElse { throwable ->
-        throwable.logcat()
+        logcat("DownloadPacker", throwable)
         PackResult.Skipped
     }
 

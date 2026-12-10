@@ -448,7 +448,7 @@ suspend fun verifyArchive(archive: Path, expectedImages: Int): Boolean = runCatc
         }
     }
 }.getOrElse { throwable ->
-    throwable.logcat()
+    logcat("verifyArchive", throwable)
     false
 }
 
