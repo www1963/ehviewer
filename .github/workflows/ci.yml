@@ -134,6 +134,9 @@ jobs:
           path: app/build/outputs/native-debug-symbols/defaultRelease/native-debug-symbols.zip
 
       - name: Upload to CI Release
+        # Skip on pull_request: fork PRs have no write token, and this release is the
+        # endpoint the in-app updater polls, so it should only ever come from our own pushes.
+        if: github.event_name != 'pull_request'
         uses: ncipollo/release-action@v1
         with:
           allowUpdates: true
