@@ -136,6 +136,10 @@ class DownloadService :
             .setOngoing(true)
             .setAutoCancel(false)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            // Set from the start: onCreate posts this notification before onStart has a chance to
+            // run, and a content intent added later does not reach the system's copy. Without it
+            // the tap falls back to a bare MAIN/LAUNCHER intent that carries no gallery id.
+            .setContentIntent(downloadingContentIntent(gid = null))
             .addAction(
                 com.hippo.ehviewer.R.drawable.v_pause_x24,
                 getString(R.string.stat_download_action_stop_all),
@@ -144,6 +148,30 @@ class DownloadService :
             .setShowWhen(false)
         return NotificationHandler(this, notifyManager, builder, ID_DOWNLOADING)
             .apply { launch { run() } }
+    }
+
+    /**
+     * Tap target for the in-progress notification.
+     *
+     * [gid] is passed as an extra when known, but the receiving side must not rely on it: the
+     * system caches the first PendingIntent registered for a notification id, so a later update
+     * may never take effect. Consumers fall back to [DownloadManager.currentTask] instead.
+     */
+    private fun downloadingContentIntent(gid: Long?): PendingIntent {
+        val bundle = Bundle()
+        if (gid != null) {
+            bundle.putLong(KEY_GID, gid)
+        }
+        val intent = Intent(this, MainActivity::class.java).apply {
+            action = ACTION_START_DOWNLOADSCENE
+            putExtra(ACTION_START_DOWNLOADSCENE_ARGS, bundle)
+        }
+        return PendingIntent.getActivity(
+            this,
+            ID_DOWNLOADING,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
     }
 
     private fun initDownloadedNotification(): NotificationHandler {
@@ -207,23 +235,12 @@ class DownloadService :
     }
 
     override fun onStart(info: DownloadInfo) {
-        val bundle = Bundle()
-        bundle.putLong(KEY_GID, info.gid)
-        val activityIntent = Intent(this, MainActivity::class.java)
-        activityIntent.action = ACTION_START_DOWNLOADSCENE
-        activityIntent.putExtra(ACTION_START_DOWNLOADSCENE_ARGS, bundle)
-        val piActivity = PendingIntent.getActivity(
-            this,
-            ID_DOWNLOADING,
-            activityIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
         downloadingNotification.run {
             builder.setContentTitle(EhUtils.getSuitableTitle(info))
                 .setContentText(null)
                 .setSubText(null)
                 .setProgress(0, 0, true)
-                .setContentIntent(piActivity)
+                .setContentIntent(downloadingContentIntent(info.gid))
             startForeground()
         }
     }

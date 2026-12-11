@@ -111,6 +111,10 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
     private var mCurrentTask: DownloadInfo? = null
     private var mCurrentSpider: SpiderQueen? = null
 
+    /** The download currently being written, if any. Used to resolve what a notification tap refers to. */
+    val currentTask: DownloadInfo?
+        get() = mCurrentTask
+
     private val mutableNotifyFlow = MutableSharedFlow<DownloadInfo>(extraBufferCapacity = 1)
     val notifyFlow = mutableNotifyFlow.asSharedFlow()
 

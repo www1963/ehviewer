@@ -252,15 +252,12 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
     val currentList by rememberUpdatedState(list)
 
     LaunchedEffect(Unit) {
-        logcat("DownloadsScreen") { "scroll collector started" }
         // Collected as an event rather than read from a nav argument so it survives the moment
         // between the notification tap and this screen becoming active, without entering the
         // back stack.
         DownloadManager.scrollRequests.collect { gid ->
-            logcat("DownloadsScreen") { "scroll request gid=$gid listSize=${currentList.size} isLoading=$isLoading" }
             snapshotFlow { isLoading }.first { !it }
             var index = currentList.indexOfFirst { it.gid == gid }
-            logcat("DownloadsScreen") { "gid=$gid index=$index" }
             if (index < 0) {
                 // The row is hidden by the active filter. The default ARTIST/null view only lists
                 // items with no artist metadata, so a gallery that has artists would never appear
@@ -274,18 +271,15 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
                 withTimeoutOrNull(RESET_FILTER_TIMEOUT_MS) {
                     snapshotFlow { currentList.indexOfFirst { it.gid == gid } }.first { it >= 0 }
                 }?.let { index = it }
-                logcat("DownloadsScreen") { "after filter reset gid=$gid index=$index" }
             }
             if (index >= 0) {
-                val firstVisible = if (gridView) gridState.firstVisibleItemIndex else listState.firstVisibleItemIndex
-                logcat("DownloadsScreen") { "scrolling gridView=$gridView index=$index firstVisible=$firstVisible" }
+                // Jump rather than animate: the row may be thousands of items away and animate has
+                // to compose every intervening entry to get there.
                 if (gridView) {
                     gridState.scrollToItem(index)
                 } else {
                     listState.scrollToItem(index)
                 }
-                val after = if (gridView) gridState.firstVisibleItemIndex else listState.firstVisibleItemIndex
-                logcat("DownloadsScreen") { "scroll done firstVisible=$after" }
             } else {
                 logcat("DownloadsScreen") { "requested gid $gid is not in the downloads list" }
             }
