@@ -108,6 +108,7 @@ import com.ehviewer.core.ui.util.takeAndClear
 import com.ehviewer.core.ui.util.thenIf
 import com.ehviewer.core.util.launch
 import com.ehviewer.core.util.launchIO
+import com.ehviewer.core.util.logcat
 import com.ehviewer.core.util.mapToLongArray
 import com.ehviewer.core.util.onEachLatest
 import com.ehviewer.core.util.withNonCancellableContext
@@ -248,12 +249,14 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
         // between the notification tap and this screen becoming active, without entering the
         // back stack.
         DownloadManager.scrollRequests.collect { gid ->
+            logcat("DownloadsScreen") { "scroll request for gid=$gid, listSize=${list.size}, isLoading=$isLoading" }
             snapshotFlow { isLoading }.first { !it }
             // The target may be hidden by the current label/keyword filter, in which case scrolling
             // would silently do nothing. Clear the filters, then wait for the row to actually show
             // up (the filtered list is rebuilt asynchronously) instead of assuming a fixed delay.
             var index = list.indexOfFirst { it.gid == gid }
             if (index < 0) {
+                logcat("DownloadsScreen") { "gid=$gid not in filtered list, resetting filters" }
                 // Reset every filter dimension, not just the label: a keyword or state filter hides
                 // the row just as effectively.
                 switchLabel(null)
@@ -263,11 +266,15 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
                 }?.let { index = it }
             }
             if (index >= 0) {
+                logcat("DownloadsScreen") { "scrolling to index=$index, gridView=$gridView" }
                 if (gridView) {
                     gridState.animateScrollToItem(index)
                 } else {
                     listState.animateScrollToItem(index)
                 }
+                logcat("DownloadsScreen") { "scroll finished, firstVisible=${if (gridView) gridState.firstVisibleItemIndex else listState.firstVisibleItemIndex}" }
+            } else {
+                logcat("DownloadsScreen") { "gid=$gid still not found, giving up" }
             }
         }
     }
