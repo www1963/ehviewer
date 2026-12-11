@@ -66,10 +66,16 @@ import com.hippo.ehviewer.util.AppConfig
 import com.hippo.ehviewer.util.ReadableTime
 import com.hippo.ehviewer.util.bodyAsUtf8Text
 import com.hippo.ehviewer.util.ensureSuccess
+import io.ktor.client.request.forms.MultiPartFormDataContent
+import io.ktor.client.request.forms.formData
+import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.HttpStatement
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.request
+import io.ktor.http.Headers
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
 import io.ktor.http.Url
 import io.ktor.util.moveToByteArray
 import io.ktor.utils.io.pool.DirectByteBufferPool
@@ -89,6 +95,7 @@ import kotlinx.serialization.json.addJsonArray
 import kotlinx.serialization.json.put
 import moe.tarsin.coroutines.removeAllSuspend
 import moe.tarsin.coroutines.runSuspendCatching
+import okio.Path
 import okio.buffer
 import okio.sink
 import splitties.init.appCtx
@@ -262,6 +269,47 @@ object EhEngine {
     suspend fun getGalleryList(url: String) = ehRequest(url, EhUrl.referer).fetchUsingAsByteBuffer(GalleryListParser::parse)
         .apply { galleryInfoList.fillInfo(url, true) }
         .takeUnless { it.galleryInfoList.isEmpty() } ?: GalleryListParser.emptyResult
+
+    /**
+     * Uploads [image] for a similarity scan and returns the result-page URL to open.
+     *
+     * The hash lookup (`f_shash`) only matches files byte-identical to an indexed image, so it finds
+     * nothing for a screenshot or a picture that went through a chat app. This is the fallback.
+     *
+     * The endpoint answers with a redirect carrying the computed hash (plus `fs_from`), so the real
+     * results live at that URL. Returning the URL rather than a parsed first page keeps paging
+     * working: the list screen needs a URL to fetch subsequent pages.
+     *
+     * Returns null on any failure — wrong type, rate limiting, not signed in. Callers treat that as
+     * "no results", so a break here never surfaces as an error on the primary (hash) path.
+     */
+    suspend fun imageSimilaritySearch(image: Path): String? = runSuspendCatching {
+        // noRedirectEhRequest exists precisely for endpoints that answer with a Location header.
+        noRedirectEhRequest(EhUrl.imageSearchUrl, EhUrl.referer) {
+            method = HttpMethod.Post
+            setBody(
+                MultiPartFormDataContent(
+                    formData {
+                        append(
+                            "sfile",
+                            image.toFile().readBytes(),
+                            Headers.build {
+                                append(HttpHeaders.ContentDisposition, "filename=\"${image.name.ifEmpty { "image.jpg" }}\"")
+                            },
+                        )
+                        // Similarity scan instead of an exact hash comparison.
+                        append("fs_similar", "on")
+                        append("f_sfile", "File Search")
+                    },
+                ),
+            )
+        }.executeSafely { response ->
+            if (response.status.value !in 300..399) return@executeSafely null
+            val location = response.headers[HttpHeaders.Location] ?: return@executeSafely null
+            // The endpoint bounces back an empty hash when it rejects the upload.
+            location.takeUnless { "f_shash=&" in it || it.endsWith("f_shash=") }
+        }
+    }.getOrNull()
 
     suspend fun getGalleryDetail(url: String) = ehRequest(url, EhUrl.referer).fetchUsingAsByteBuffer(GalleryDetailParser::parse).run {
         event?.let {

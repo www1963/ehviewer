@@ -34,10 +34,14 @@ import com.ehviewer.core.ui.util.snackBarPadding
 import com.ehviewer.core.util.launch
 import com.ehviewer.core.util.launchUI
 import com.ehviewer.core.util.withIOContext
+import com.hippo.ehviewer.client.EhEngine
 import com.hippo.ehviewer.client.data.ListUrlBuilder
 import com.hippo.ehviewer.client.data.ListUrlBuilder.Companion.MODE_IMAGE_SEARCH
+import com.hippo.ehviewer.client.parser.GalleryListUrlParser
 import com.hippo.ehviewer.ui.Screen
+import com.hippo.ehviewer.ui.destinations.GalleryListScreenDestination
 import com.hippo.ehviewer.ui.main.ImageSearch
+import com.hippo.ehviewer.ui.tools.awaitConfirmationOrCancel
 import com.hippo.ehviewer.util.pickVisualMedia
 import com.hippo.ehviewer.util.sha1
 import com.ramcosta.composedestinations.annotation.Destination
@@ -45,6 +49,7 @@ import com.ramcosta.composedestinations.annotation.RootGraph
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
 import moe.tarsin.navigate
 import moe.tarsin.snackbar
+import moe.tarsin.string
 
 @Destination<RootGraph>
 @Composable
@@ -66,12 +71,36 @@ fun AnimatedVisibilityScope.ImageSearchScreen(navigator: DestinationsNavigator) 
                     val uri = imageUri
                     if (uri != null) {
                         launchUI {
-                            navigate(
-                                ListUrlBuilder(
-                                    mode = MODE_IMAGE_SEARCH,
-                                    hash = withIOContext { uri.toOkioPath().sha1() },
-                                ).asDst(),
-                            )
+                            val path = withIOContext { uri.toOkioPath() }
+                            val hash = withIOContext { path.sha1() }
+                            val hashSearch = ListUrlBuilder(mode = MODE_IMAGE_SEARCH, hash = hash)
+                            // Exact hash match needs no upload and answers instantly when the picture
+                            // is byte-identical to an indexed one.
+                            val exact = runCatching { EhEngine.getGalleryList(hashSearch.build()) }.getOrNull()
+                            if (!exact?.galleryInfoList.isNullOrEmpty()) {
+                                navigate(hashSearch.asDst())
+                                return@launchUI
+                            }
+                            // Nothing byte-identical — the usual outcome for a screenshot or a
+                            // re-encoded picture. Offer a similarity scan, which costs an upload.
+                            // Cancelling this dialog cancels the coroutine, so nothing is uploaded.
+                            // Whatever happens below, the hash search above already ran and every
+                            // other search mode is untouched.
+                            awaitConfirmationOrCancel(
+                                confirmText = android.R.string.ok,
+                                title = R.string.image_search_exact_failed,
+                            ) {
+                                Text(stringResource(R.string.image_search_use_similarity))
+                            }
+                            val resultUrl = runCatching { EhEngine.imageSimilaritySearch(path) }.getOrNull()
+                            // The redirect URL is an ordinary search URL, so it converts into the
+                            // same ListUrlBuilder every other list screen uses.
+                            val builder = resultUrl?.let { GalleryListUrlParser.parse(it) }
+                            if (builder != null) {
+                                navigate(GalleryListScreenDestination(builder))
+                            } else {
+                                snackbar(string(R.string.image_search_no_result))
+                            }
                         }
                     } else {
                         launch { snackbar(selectImageFirst) }
