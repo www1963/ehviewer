@@ -108,7 +108,6 @@ import com.ehviewer.core.ui.util.takeAndClear
 import com.ehviewer.core.ui.util.thenIf
 import com.ehviewer.core.util.launch
 import com.ehviewer.core.util.launchIO
-import com.ehviewer.core.util.logcat
 import com.ehviewer.core.util.mapToLongArray
 import com.ehviewer.core.util.onEachLatest
 import com.ehviewer.core.util.withNonCancellableContext
@@ -280,8 +279,6 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
                 } else {
                     listState.scrollToItem(index)
                 }
-            } else {
-                logcat("DownloadsScreen") { "requested gid $gid is not in the downloads list" }
             }
         }
     }
