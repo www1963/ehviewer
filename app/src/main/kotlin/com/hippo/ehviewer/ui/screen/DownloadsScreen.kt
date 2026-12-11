@@ -149,6 +149,9 @@ import sh.calvin.reorderable.rememberReorderableLazyListState
 /** How long to wait for a filter reset before giving up on scrolling to a requested gallery. */
 private const val RESET_FILTER_TIMEOUT_MS = 2_000L
 
+/** Beyond this many rows, jump instead of animating through every intervening item. */
+private const val ANIMATE_SCROLL_MAX_DISTANCE = 50
+
 @Destination<RootGraph>
 @Composable
 fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = Screen(navigator) {
@@ -244,37 +247,47 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
         fabHidden = false
     }
 
+    // `list` is recreated whenever the filter changes, but the collector below is started once and
+    // would otherwise keep the first instance forever.
+    val currentList by rememberUpdatedState(list)
+
     LaunchedEffect(Unit) {
+        logcat("DownloadsScreen") { "scroll collector started" }
         // Collected as an event rather than read from a nav argument so it survives the moment
         // between the notification tap and this screen becoming active, without entering the
         // back stack.
         DownloadManager.scrollRequests.collect { gid ->
-            logcat("DownloadsScreen") { "scroll request for gid=$gid, listSize=${list.size}, isLoading=$isLoading" }
+            logcat("DownloadsScreen") { "scroll request gid=$gid listSize=${currentList.size} isLoading=$isLoading" }
             snapshotFlow { isLoading }.first { !it }
-            // The target may be hidden by the current label/keyword filter, in which case scrolling
-            // would silently do nothing. Clear the filters, then wait for the row to actually show
-            // up (the filtered list is rebuilt asynchronously) instead of assuming a fixed delay.
-            var index = list.indexOfFirst { it.gid == gid }
+            var index = currentList.indexOfFirst { it.gid == gid }
+            logcat("DownloadsScreen") { "gid=$gid index=$index" }
             if (index < 0) {
-                logcat("DownloadsScreen") { "gid=$gid not in filtered list, resetting filters" }
-                // Reset every filter dimension, not just the label: a keyword or state filter hides
-                // the row just as effectively.
-                switchLabel(null)
-                filterState = filterState.copy(state = -1, keyword = "")
+                // The row is hidden by the active filter. The default ARTIST/null view only lists
+                // items with no artist metadata, so a gallery that has artists would never appear
+                // there. Switch to the unfiltered view ("all" in CUSTOM mode) and clear the rest.
+                filterState = DownloadsFilterState(DownloadsFilterMode.CUSTOM, label = "")
+                // Keep the persisted filter in sync so re-entering the screen stays unfiltered.
+                Settings.recentDownloadLabel.value = ""
+                // Bumping the key rebuilds the list from the current download list even when the
+                // filter state above already matched.
+                invalidateKey = !invalidateKey
                 withTimeoutOrNull(RESET_FILTER_TIMEOUT_MS) {
-                    snapshotFlow { list.indexOfFirst { it.gid == gid } }.first { it >= 0 }
+                    snapshotFlow { currentList.indexOfFirst { it.gid == gid } }.first { it >= 0 }
                 }?.let { index = it }
+                logcat("DownloadsScreen") { "after filter reset gid=$gid index=$index" }
             }
             if (index >= 0) {
-                logcat("DownloadsScreen") { "scrolling to index=$index, gridView=$gridView" }
+                val firstVisible = if (gridView) gridState.firstVisibleItemIndex else listState.firstVisibleItemIndex
+                logcat("DownloadsScreen") { "scrolling gridView=$gridView index=$index firstVisible=$firstVisible" }
                 if (gridView) {
-                    gridState.animateScrollToItem(index)
+                    gridState.scrollToItem(index)
                 } else {
-                    listState.animateScrollToItem(index)
+                    listState.scrollToItem(index)
                 }
-                logcat("DownloadsScreen") { "scroll finished, firstVisible=${if (gridView) gridState.firstVisibleItemIndex else listState.firstVisibleItemIndex}" }
+                val after = if (gridView) gridState.firstVisibleItemIndex else listState.firstVisibleItemIndex
+                logcat("DownloadsScreen") { "scroll done firstVisible=$after" }
             } else {
-                logcat("DownloadsScreen") { "gid=$gid still not found, giving up" }
+                logcat("DownloadsScreen") { "requested gid $gid is not in the downloads list" }
             }
         }
     }

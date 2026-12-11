@@ -119,6 +119,7 @@ import com.ehviewer.core.ui.util.LocalWindowSizeClass
 import com.ehviewer.core.util.isAtLeastQ
 import com.ehviewer.core.util.isAtLeastR
 import com.ehviewer.core.util.isAtLeastS
+import com.ehviewer.core.util.logcat
 import com.ehviewer.core.util.withIOContext
 import com.hippo.ehviewer.EhApplication.Companion.initialized
 import com.hippo.ehviewer.Settings
@@ -321,7 +322,9 @@ class MainActivity : AppCompatActivity() {
                             // bundle as untrusted: a missing payload just means "open downloads", and a
                             // bogus gid is harmless because the screen verifies the row exists.
                             val args = intent.getBundleExtra(DownloadService.ACTION_START_DOWNLOADSCENE_ARGS)
-                            args?.getLong(DownloadService.KEY_GID, -1L)?.takeIf { it != -1L }?.let(DownloadManager::requestScrollTo)
+                            val gid = args?.getLong(DownloadService.KEY_GID, -1L) ?: -1L
+                            logcat("MainActivity") { "download scene intent, gid=$gid" }
+                            gid.takeIf { it != -1L }?.let(DownloadManager::requestScrollTo)
                             navigator.navigate(DownloadsScreenDestination) {
                                 launchSingleTop = true
                             }
