@@ -1,0 +1,44 @@
+name: Clippy
+
+# Manual only: no push, pull_request, schedule or tag triggers.
+# Running this check locally is recommended; use the Actions tab only when a remote run
+# is really needed (private-repo Actions minutes are limited).
+#
+# Local equivalent (requires the aarch64-linux-android Rust target):
+#   cd app/src/main/rust && cargo clippy --target aarch64-linux-android --all-features -- -D warnings
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: clippy-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: nightly-2026-10-07
+  RUST_TARGETS: aarch64-linux-android
+
+jobs:
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ env.RUST_TARGETS }}
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./app/src/main/rust"
+          shared-key: clippy-${{ runner.os }}
+
+      - name: Clippy Check
+        working-directory: ./app/src/main/rust
+        run: cargo clippy --target aarch64-linux-android --all-features -- -D warnings

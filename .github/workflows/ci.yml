@@ -1,6 +1,8 @@
 name: CI
 
-# Manual only: start it from the Actions tab.
+# Manual only: start it from the Actions tab. This workflow only builds the arm64-v8a APK;
+# code-quality checks are separate manual-only workflows (format.yml, clippy.yml) so they do
+# not spend Actions minutes on every APK build.
 on:
   workflow_dispatch:
 
@@ -15,52 +17,6 @@ env:
   RUST_TARGETS: aarch64-linux-android
 
 jobs:
-  check:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Setup Java
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version-file: .java-version
-
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v4
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: ${{ env.RUST_TARGETS }}
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "./app/src/main/rust"
-          shared-key: ${{ runner.os }}
-
-      - name: Rustfmt Check
-        working-directory: ./app/src/main/rust
-        run: cargo fmt --all -- --check
-
-      - name: Clippy Check
-        working-directory: ./app/src/main/rust
-        run: cargo clippy --target aarch64-linux-android --all-features -- -D warnings
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          cache-read-only: true
-
-      - name: Check build-logic
-        run: ./gradlew :build-logic:convention:check
-
-      - name: Spotless Check
-        run: ./gradlew spotlessCheck
-
   default:
     runs-on: ubuntu-latest
     permissions:
@@ -84,11 +40,15 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ env.RUST_TARGETS }}
 
+      # Cargo is driven by CMake/Corrosion, so its real target directory is under app/.cxx,
+      # not app/src/main/rust/target. Cache only the crate registry/git downloads here;
+      # the native build output is cached by the CMake Cache step below.
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "./app/src/main/rust"
-          shared-key: ${{ runner.os }}
+          shared-key: build-${{ runner.os }}
+          cache-targets: false
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
