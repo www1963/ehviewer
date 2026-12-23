@@ -1,21 +1,27 @@
 package com.hippo.ehviewer.spider
 
-import arrow.fx.coroutines.parMapNotNull
 import com.ehviewer.core.database.model.DownloadInfo
 import com.ehviewer.core.files.delete
 import com.ehviewer.core.files.exists
 import com.ehviewer.core.files.find
 import com.ehviewer.core.files.isDirectory
 import com.ehviewer.core.files.list
-import com.ehviewer.core.model.GalleryInfo
 import com.ehviewer.core.util.logcat
-import com.hippo.ehviewer.client.EhUtils
-import com.hippo.ehviewer.download.DownloadManager
-import com.hippo.ehviewer.download.archiveFile
 import com.hippo.ehviewer.download.downloadDir
 import com.hippo.ehviewer.spider.SpiderQueen.Companion.SPIDER_INFO_FILENAME
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import moe.tarsin.coroutines.runSuspendCatching
 import okio.Path
 
@@ -26,51 +32,95 @@ sealed interface PackResult {
     /** A new archive was written, verified, and the loose images were removed. */
     data object Packed : PackResult
 
-    /** Nothing to do: already archived, or the folder holds no packable images. */
+    /** Nothing to do: already archived, or the folder holds no packable images, or packing failed. */
     data object Skipped : PackResult
 }
 
 /**
- * Batch-converts loose-image download folders into CBZ archives.
+ * Packs loose-image download folders into CBZ archives, one item at a time.
  *
- * Each item is handled independently and in three steps: pack to `<gid>.cbz`, verify the archive
- * with the app's own reader ([verifyArchive]), and only then delete the images it contains. A
- * failure in any step leaves the previous state untouched, so the operation is always resumable.
+ * The download list asks [probe] about rows as they become visible and offers [requestPack] only for
+ * items whose folder holds loose images. Each item is handled independently in three steps: pack to
+ * `<gid>.cbz`, verify the archive with the app's own reader ([verifyArchive]), and only then delete
+ * the images it contains. A failure in any step leaves the previous state untouched, so the
+ * operation is always resumable.
  */
 object DownloadPacker {
-    /**
-     * Items are examined in parallel, but directory listings go through FUSE on Android and
-     * saturating it makes the whole phone sluggish; a modest bound keeps the scan responsive.
-     */
-    private const val SCAN_CONCURRENCY = 8
+    /** What the download list should show for an item's pack button. */
+    enum class State {
+        /** The folder holds loose pages and no archive, so it can be packed now. */
+        PACKABLE,
+
+        /** A pack is in flight for this item. */
+        PACKING,
+
+        /** Nothing to pack: already archived, no loose pages, or the folder is unreadable. */
+        UNAVAILABLE,
+    }
+
+    private val _states = MutableStateFlow<Map<Long, State>>(emptyMap())
 
     /**
-     * Download items that could be packed: finished, on disk, and without an existing archive.
-     *
-     * Reads [DownloadManager.downloadInfoList] rather than walking the download directory, so this
-     * never touches folders the app did not create.
-     *
-     * Cost: only `stat` calls — one directory check plus one archive probe per candidate, both on
-     * paths derived from the known gid. Deliberately no `list()` here: enumerating a folder's entries
-     * costs far more than a lookup and would dominate the scan on a large library. Whether a folder
-     * actually holds loose images is decided during packing, where the listing is unavoidable
-     * anyway; an empty folder simply reports [PackResult.Skipped].
-     *
-     * [onProgress] receives (examined, total) so the caller can show that the scan is alive.
+     * Probe results and in-flight markers keyed by gid. Entries only exist for items the list has
+     * actually shown; clearing is handled by [clearProbeCache].
      */
-    suspend fun scan(onProgress: suspend (Int, Int) -> Unit = { _, _ -> }): List<DownloadInfo> {
-        val candidates = DownloadManager.downloadInfoList
-        val total = candidates.size
-        val examined = AtomicInteger(0)
-        return candidates.parMapNotNull(concurrency = SCAN_CONCURRENCY) { info ->
-            // Called from several coroutines at once; the caller must make its sink thread-safe.
-            onProgress(examined.incrementAndGet(), total)
-            if (info.state != DownloadInfo.STATE_FINISH || info.dirname == null) return@parMapNotNull null
-            // One probe covers both "<gid>.cbz" and "<gid>.zip".
-            if (info.archiveFile != null) return@parMapNotNull null
-            val dir = info.downloadDir ?: return@parMapNotNull null
-            runSuspendCatching { dir.isDirectory }.getOrDefault(false).let { exists -> info.takeIf { exists } }
+    val states: StateFlow<Map<Long, State>> = _states.asStateFlow()
+
+    /**
+     * Outlives the download list so a pack keeps running after the screen is left. Packing is
+     * serialized because the native archive verification uses global state.
+     */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val packMutex = Mutex()
+
+    /**
+     * Classifies [info] from a single directory listing: finished, readable folder, no existing
+     * archive, and at least one loose page. Page completeness and image integrity are deliberately
+     * left to [packOne], which only runs after the user taps the button.
+     *
+     * Must be called from an IO context. Items already being packed keep [State.PACKING].
+     */
+    suspend fun probe(info: DownloadInfo) {
+        if (info.state != DownloadInfo.STATE_FINISH) return
+        val gid = info.gid
+        if (_states.value[gid] == State.PACKING) return
+        // list() yields an empty list for an unreadable or unmounted folder, which is classified as
+        // unavailable; a folder that cannot be read right now simply gets no pack button.
+        val names = info.downloadDir?.list()?.map { it.name }.orEmpty()
+        val state = when {
+            names.isEmpty() -> State.UNAVAILABLE
+            "$gid.cbz" in names || "$gid.zip" in names -> State.UNAVAILABLE
+            names.any { it.matches(FileNameRegex) } -> State.PACKABLE
+            else -> State.UNAVAILABLE
         }
+        // The caller may cancel while the blocking listing runs (left the screen, or a newer finish
+        // event superseded this probe); a cancelled probe must not leave its result behind.
+        currentCoroutineContext().ensureActive()
+        _states.update { current -> if (current[gid] == State.PACKING) current else current + (gid to state) }
+    }
+
+    /**
+     * Packs [info] if it is currently [State.PACKABLE]; repeated taps and non-packable items are
+     * ignored. [onFinished] is invoked on a background thread after the state has been updated.
+     */
+    fun requestPack(info: DownloadInfo, onFinished: (PackResult) -> Unit = {}) {
+        val gid = info.gid
+        val previous = _states.getAndUpdate { current ->
+            if (current[gid] == State.PACKABLE) current + (gid to State.PACKING) else current
+        }
+        if (previous[gid] != State.PACKABLE) return
+        scope.launch {
+            val result = packMutex.withLock { packOne(info) }
+            _states.update { current ->
+                current + (gid to if (result == PackResult.Packed) State.UNAVAILABLE else State.PACKABLE)
+            }
+            onFinished(result)
+        }
+    }
+
+    /** Drops cached probe results for the download list, keeping in-flight pack markers. */
+    fun clearProbeCache() {
+        _states.update { current -> current.filterValues { it == State.PACKING } }
     }
 
     /**
@@ -97,10 +147,10 @@ object DownloadPacker {
      * Packs one item. Returns [PackResult.Packed] only when the archive was verified and the source
      * images were deleted.
      *
-     * Never throws: any failure is logged and reported as [PackResult.Skipped] so a single bad item
-     * cannot abort the batch.
+     * Never throws: any failure is logged and reported as [PackResult.Skipped] so the item can be
+     * retried without affecting other items.
      */
-    suspend fun packOne(info: DownloadInfo): PackResult = runSuspendCatching {
+    private suspend fun packOne(info: DownloadInfo): PackResult = runSuspendCatching {
         val dirname = info.dirname ?: return@runSuspendCatching PackResult.Skipped
         val dir = info.downloadDir?.takeIf { it.isDirectory } ?: return@runSuspendCatching PackResult.Skipped
         val gid = info.gid
@@ -140,28 +190,4 @@ object DownloadPacker {
         logcat("DownloadPacker", throwable)
         PackResult.Skipped
     }
-
-    /**
-     * Packs [items] one at a time, stopping at the next item boundary once [cancelled] is set.
-     *
-     * Progress is reported through [onProgress] as (finished, current item name). Packing a single
-     * item is never interrupted, so cancellation cannot leave a half-written archive behind.
-     */
-    suspend fun packAll(
-        items: List<DownloadInfo>,
-        cancelled: AtomicBoolean,
-        onProgress: suspend (Int, String) -> Unit,
-    ): Int {
-        var packed = 0
-        items.forEachIndexed { index, info ->
-            if (cancelled.get()) return packed
-            onProgress(index, info.galleryInfo.getSuitableTitleForPacking())
-            if (packOne(info) == PackResult.Packed) packed++
-        }
-        onProgress(items.size, "")
-        return packed
-    }
-    private fun GalleryInfo.getSuitableTitleForPacking(): String = runCatching {
-        EhUtils.getSuitableTitle(this)
-    }.getOrDefault(gid.toString())
 }

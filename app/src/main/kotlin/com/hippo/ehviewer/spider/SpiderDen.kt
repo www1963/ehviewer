@@ -332,6 +332,9 @@ class SpiderDen(val info: GalleryInfo) {
 
         val temp = dir / "$archiveName$TEMP_SUFFIX"
         return runCatching {
+            // A previous run may have been killed before its rename; the rw descriptor below does
+            // not truncate, so a stale partial archive would otherwise be carried into the new one.
+            temp.delete()
             resourceScope {
                 val comicInfo = (dir / COMIC_INFO_FILE).takeIf { it.exists() }
                 // File descriptors stay open for the whole scope, i.e. until archiveFdBatch returns.

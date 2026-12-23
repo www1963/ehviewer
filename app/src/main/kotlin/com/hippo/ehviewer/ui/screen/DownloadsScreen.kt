@@ -62,6 +62,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.fork.SwipeToDismissBox
 import androidx.compose.material3.fork.SwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -121,6 +122,8 @@ import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.DownloadService
 import com.hippo.ehviewer.download.DownloadsFilterMode
 import com.hippo.ehviewer.download.SortMode
+import com.hippo.ehviewer.spider.DownloadPacker
+import com.hippo.ehviewer.spider.PackResult
 import com.hippo.ehviewer.ui.DrawerHandle
 import com.hippo.ehviewer.ui.Screen
 import com.hippo.ehviewer.ui.confirmRemoveDownloadRange
@@ -139,14 +142,19 @@ import com.ramcosta.composedestinations.annotation.RootGraph
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import moe.tarsin.navigate
+import moe.tarsin.snackbar
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 
 /** How long to wait for a filter reset before giving up on scrolling to a requested gallery. */
 private const val RESET_FILTER_TIMEOUT_MS = 2_000L
+
+/** How long the list must stay still before visible rows are probed for loose pages. */
+private const val PROBE_SETTLE_MS = 250L
 
 /** Beyond this many rows, jump instead of animating through every intervening item. */
 private const val ANIMATE_SCROLL_MAX_DISTANCE = 50
@@ -239,6 +247,10 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
 
     val listState = rememberLazyListState()
     val gridState = rememberLazyStaggeredGridState()
+    val packStates by DownloadPacker.states.collectAsState()
+    var finishTick by remember { mutableIntStateOf(0) }
+    val packSuccess = stringResource(R.string.download_pack_success)
+    val packFailed = stringResource(R.string.download_pack_failed)
 
     fun switchLabel(label: String?) {
         Settings.recentDownloadLabel.value = label
@@ -281,6 +293,41 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
                 }
             }
         }
+    }
+
+    LaunchedEffect(Unit) {
+        DownloadManager.notifyFlow.collect { info ->
+            if (info.state == DownloadInfo.STATE_FINISH) {
+                // A finished item may be a re-download of one previously probed; drop cached results
+                // so visible rows are re-examined, while packs in flight keep their spinner.
+                DownloadPacker.clearProbeCache()
+                finishTick++
+            }
+        }
+    }
+
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            val tick = finishTick
+            val visible = if (gridView) {
+                emptyList<DownloadInfo>()
+            } else {
+                listState.layoutInfo.visibleItemsInfo.mapNotNull { item ->
+                    currentList.getOrNull(item.index)?.takeIf { it.state == DownloadInfo.STATE_FINISH && it.dirname != null }
+                }
+            }
+            tick to visible
+        }.collectLatest { (_, visible) ->
+            delay(PROBE_SETTLE_MS)
+            val pending = visible.filter { DownloadPacker.states.value[it.gid] == null }
+            if (pending.isNotEmpty()) {
+                withIOContext { pending.forEach { DownloadPacker.probe(it) } }
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { DownloadPacker.clearProbeCache() }
     }
 
     LaunchedEffect(filterState) {
@@ -690,6 +737,14 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
                                 info = info,
                                 selectMode = selectMode,
                                 showProgress = showProgress,
+                                packState = packStates[info.gid],
+                                onPack = {
+                                    DownloadPacker.requestPack(info) { result ->
+                                        launch {
+                                            snackbar(if (result == PackResult.Packed) packSuccess else packFailed)
+                                        }
+                                    }
+                                },
                                 modifier = Modifier.height(height),
                                 interactionSource = interactionSource,
                             )
