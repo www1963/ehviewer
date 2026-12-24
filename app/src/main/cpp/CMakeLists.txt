@@ -139,11 +139,13 @@ endif ()
 
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ../../../../rust-toolchain.toml)
 unset(Rust_TOOLCHAIN CACHE)
+# Keep Cargo output separate from the ABI-specific CMake tree so CI can cache it independently.
+get_filename_component(cargo_target_dir "${CMAKE_CURRENT_LIST_DIR}/../../../build/cargo" ABSOLUTE)
+set(CORROSION_CARGO_TARGET_DIR "${cargo_target_dir}" CACHE PATH "Cargo target directory for Android Rust builds" FORCE)
 FetchContent_Declare(
         Corrosion
-        GIT_REPOSITORY https://github.com/FooIbar/corrosion.git
-        GIT_TAG v0.6.1
-        GIT_SHALLOW 1
+        GIT_REPOSITORY https://github.com/corrosion-rs/corrosion.git
+        GIT_TAG 8babc44f331941d76ab93a238377cfdac43a23ec
 )
 
 FetchContent_MakeAvailable(Corrosion)
