@@ -126,6 +126,7 @@ import com.hippo.ehviewer.client.data.ListUrlBuilder
 import com.hippo.ehviewer.client.parser.GalleryDetailUrlParser
 import com.hippo.ehviewer.client.parser.GalleryPageUrlParser
 import com.hippo.ehviewer.collectAsState
+import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.DownloadService
 import com.hippo.ehviewer.download.downloadLocation
 import com.hippo.ehviewer.ui.destinations.DownloadScreenDestination
@@ -163,6 +164,7 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
@@ -226,6 +228,7 @@ class MainActivity : AppCompatActivity() {
             val scope = rememberCoroutineScope()
             val navController = rememberNavController()
             val navigator = navController.rememberDestinationsNavigator()
+            val currentDestination by navController.currentDestinationAsState()
             fun closeDrawer(callback: () -> Unit = {}) = scope.launch {
                 navDrawerState.close()
                 callback()
@@ -316,11 +319,35 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                         DownloadService.ACTION_START_DOWNLOADSCENE -> {
-                            val args = intent.getBundleExtra(DownloadService.ACTION_START_DOWNLOADSCENE_ARGS)!!
-                            if (args.getString(DownloadService.KEY_ACTION) == DownloadService.ACTION_CLEAR_DOWNLOAD_SERVICE) {
+                            // MainActivity is exported, so this intent is reachable by any app. Treat the
+                            // bundle as untrusted: a missing payload just means "open downloads", and a
+                            // bogus gid is harmless because the screen verifies the row exists.
+                            val args = intent.getBundleExtra(DownloadService.ACTION_START_DOWNLOADSCENE_ARGS)
+                            if (args?.getString(DownloadService.KEY_ACTION) == DownloadService.ACTION_CLEAR_DOWNLOAD_SERVICE) {
                                 DownloadService.clear()
                             }
-                            navigator.navigate(DownloadsScreenDestination)
+                            // The in-progress notification's intent may not carry a gid: the system keeps
+                            // the first PendingIntent registered for a notification id, so the update
+                            // posted later is silently ignored. Fall back to whatever is downloading now.
+                            val gid = args?.getLong(DownloadService.KEY_GID, -1L)?.takeIf { it != -1L }
+                                ?: if (args?.getBoolean(DownloadService.KEY_FOLLOW_CURRENT_TASK, false) == true) {
+                                    DownloadManager.currentTask?.gid
+                                } else {
+                                    null
+                                }
+                            // The initial destination may not be known yet on a cold start. Wait for the
+                            // first real destination rather than treating null as another screen.
+                            val destination = if (currentDestination != null) {
+                                currentDestination
+                            } else {
+                                snapshotFlow { currentDestination }.first { it != null }
+                            }
+                            if (destination !== DownloadsScreenDestination) {
+                                navigator.navigate(DownloadsScreenDestination) {
+                                    launchSingleTop = true
+                                }
+                            }
+                            gid?.let(DownloadManager::requestScrollTo)
                         }
                     }
                 }
@@ -375,7 +402,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 onPauseOrDispose { job.cancel() }
             }
-            val currentDestination by navController.currentDestinationAsState()
             val drawerHandle = remember { mutableStateListOf<Long>() }
             var snackbarFabPadding by remember { mutableStateOf(0.dp) }
             val drawerEnabled = drawerHandle.isNotEmpty()

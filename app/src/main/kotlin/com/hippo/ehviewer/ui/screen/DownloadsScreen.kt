@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.items
+import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
@@ -61,6 +62,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.fork.SwipeToDismissBox
 import androidx.compose.material3.fork.SwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -74,6 +76,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSerializable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -108,6 +111,7 @@ import com.ehviewer.core.util.launch
 import com.ehviewer.core.util.launchIO
 import com.ehviewer.core.util.mapToLongArray
 import com.ehviewer.core.util.onEachLatest
+import com.ehviewer.core.util.withIOContext
 import com.ehviewer.core.util.withNonCancellableContext
 import com.ehviewer.core.util.withUIContext
 import com.hippo.ehviewer.EhDB
@@ -119,6 +123,8 @@ import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.DownloadService
 import com.hippo.ehviewer.download.DownloadsFilterMode
 import com.hippo.ehviewer.download.SortMode
+import com.hippo.ehviewer.spider.DownloadPacker
+import com.hippo.ehviewer.spider.PackResult
 import com.hippo.ehviewer.ui.DrawerHandle
 import com.hippo.ehviewer.ui.Screen
 import com.hippo.ehviewer.ui.confirmRemoveDownloadRange
@@ -137,9 +143,18 @@ import com.ramcosta.composedestinations.annotation.RootGraph
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import moe.tarsin.navigate
+import moe.tarsin.snackbar
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
+
+/** How long the list must stay still before visible rows are probed for loose pages. */
+private const val PROBE_SETTLE_MS = 250L
+
+/** Beyond this many rows, jump instead of animating through every intervening item. */
+private const val ANIMATE_SCROLL_MAX_DISTANCE = 50
 
 @Destination<RootGraph>
 @Composable
@@ -154,6 +169,7 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
     var searchBarExpanded by rememberSaveable { mutableStateOf(false) }
     var searchBarOffsetY by remember { mutableIntStateOf(0) }
     val animateItems by Settings.animateItems.collectAsState()
+    var packSettingEnabled by remember { mutableStateOf(Settings.saveAsCbz.value) }
 
     var fabExpanded by remember { mutableStateOf(false) }
     var fabHidden by remember { mutableStateOf(false) }
@@ -227,10 +243,90 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
     }
     val totalCount = remember(downloadsCountGroupByLabel) { downloadsCountGroupByLabel.values.sum() }
 
+    val listState = rememberLazyListState()
+    val gridState = rememberLazyStaggeredGridState()
+    var finishTick by remember { mutableIntStateOf(0) }
+    val packSuccess = stringResource(R.string.download_pack_success)
+    val packFailed = stringResource(R.string.download_pack_failed)
+
     fun switchLabel(label: String?) {
         Settings.recentDownloadLabel.value = label
         filterState = filterState.copy(label = label)
         fabHidden = false
+    }
+
+    // `list` is recreated whenever the filter changes, but the collector below is started once and
+    // would otherwise keep the first instance forever.
+    val currentList by rememberUpdatedState(list)
+    val packStates by DownloadPacker.states.collectAsState()
+
+    LaunchedEffect(Unit) {
+        // Collected as an event rather than read from a nav argument so it survives the moment
+        // between the notification tap and this screen becoming active, without entering the
+        // back stack.
+        DownloadManager.scrollRequests.collect { gid ->
+            snapshotFlow { isLoading }.first { !it }
+            // A hidden or removed row is not a reason to change the user's filter.
+            val index = currentList.indexOfFirst { it.gid == gid }
+            if (index >= 0) {
+                // Jump rather than animate: the row may be thousands of items away and animate has
+                // to compose every intervening entry to get there.
+                if (gridView) {
+                    gridState.scrollToItem(index)
+                } else {
+                    listState.scrollToItem(index)
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        // Also clear on entering the list, and on either setting change: only in-flight packs retain
+        // their markers. A quick off/on pair still causes a fresh probe instead of reusing results.
+        Settings.saveAsCbz.valueFlow().collect { enabled ->
+            DownloadPacker.clearProbeCache()
+            packSettingEnabled = enabled
+            finishTick++
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        DownloadManager.notifyFlow.collect { info ->
+            if (info.state == DownloadInfo.STATE_FINISH) {
+                // A finished item may be a re-download of one previously probed; drop cached results
+                // so visible rows are re-examined, while packs in flight keep their spinner.
+                DownloadPacker.clearProbeCache()
+                finishTick++
+            }
+        }
+    }
+
+    LaunchedEffect(listState, packSettingEnabled) {
+        snapshotFlow {
+            val visible = if (!packSettingEnabled || gridView) {
+                emptyList<DownloadInfo>()
+            } else {
+                listState.layoutInfo.visibleItemsInfo.mapNotNull { item ->
+                    currentList.getOrNull(item.index)?.takeIf { it.state == DownloadInfo.STATE_FINISH && it.dirname != null }
+                }
+            }
+            // Re-enabling revisits cached results as well; while off only in-flight markers can remain.
+            Triple(packSettingEnabled, finishTick, visible)
+        }.collectLatest { (enabled, _, visible) ->
+            if (!enabled) {
+                DownloadPacker.clearProbeCache()
+                return@collectLatest
+            }
+            delay(PROBE_SETTLE_MS)
+            val pending = visible.filter { DownloadPacker.states.value[it.gid] == null }
+            if (pending.isNotEmpty()) {
+                withIOContext { pending.forEach { DownloadPacker.probe(it) } }
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { DownloadPacker.clearProbeCache() }
     }
 
     LaunchedEffect(filterState) {
@@ -584,6 +680,7 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
                 val gridInterval = dimensionResource(com.hippo.ehviewer.R.dimen.gallery_grid_interval)
                 val thumbColumns by Settings.thumbColumns.collectAsState()
                 FastScrollLazyVerticalStaggeredGrid(
+                    state = gridState,
                     columns = StaggeredGridCells.Fixed(thumbColumns),
                     modifier = Modifier.nestedScroll(searchBarConnection).fillMaxSize(),
                     contentPadding = realPadding,
@@ -603,6 +700,7 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
                 }
             } else {
                 FastScrollLazyColumn(
+                    state = listState,
                     modifier = Modifier.nestedScroll(searchBarConnection).fillMaxSize(),
                     contentPadding = realPadding,
                     verticalArrangement = Arrangement.spacedBy(dimensionResource(com.hippo.ehviewer.R.dimen.gallery_list_interval)),
@@ -638,6 +736,15 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
                                 info = info,
                                 selectMode = selectMode,
                                 showProgress = showProgress,
+                                // Hiding all pack UI while the setting is off also covers an in-flight spinner.
+                                packState = if (packSettingEnabled) packStates[info.gid] else null,
+                                onPack = {
+                                    DownloadPacker.requestPack(info) { result ->
+                                        launch {
+                                            snackbar(if (result == PackResult.Packed) packSuccess else packFailed)
+                                        }
+                                    }
+                                },
                                 modifier = Modifier.height(height),
                                 interactionSource = interactionSource,
                             )

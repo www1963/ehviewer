@@ -212,6 +212,9 @@
     <string name="download_state_downloaded">已下载</string>
     <string name="download_state_failed">失败</string>
     <string name="download_state_failed_2">%d 未完成</string>
+    <string name="download_pack_cbz">压缩为 CBZ</string>
+    <string name="download_pack_success">已打包为 CBZ</string>
+    <string name="download_pack_failed">未打包（图片不完整或无法读取），原图已保留</string>
     <string name="download_state_finish">已完成</string>
     <string name="stat_509_alert_title">509 警告</string>
     <string name="stat_509_alert_text">图片配额已用尽。请停止下载，休息一下。</string>

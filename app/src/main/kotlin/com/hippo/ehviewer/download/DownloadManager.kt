@@ -60,8 +60,11 @@ import com.hippo.ehviewer.util.runAssertingNotMainThread
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -73,6 +76,19 @@ import okio.Path.Companion.toPath
 
 object DownloadManager : OnSpiderListener, CoroutineScope {
     override val coroutineContext = Dispatchers.IO + Job()
+
+    /**
+     * One-shot requests to scroll the downloads list to a gallery. A bounded channel is the right
+     * primitive here: the event must survive the gap until the screen starts collecting, and only
+     * one consumer handles it. It is deliberately not navigation state, so it never enters the
+     * back stack and never replays after process death.
+     */
+    private val scrollRequestChannel = Channel<Long>(Channel.BUFFERED)
+    val scrollRequests: Flow<Long> = scrollRequestChannel.receiveAsFlow()
+
+    fun requestScrollTo(gid: Long) {
+        scrollRequestChannel.trySend(gid)
+    }
 
     // All download info list
     private val allInfoList = runAssertingNotMainThread { EhDB.getAllDownloadInfo() as MutableList }
@@ -92,8 +108,13 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
     // Store download info wait to start
     private val mWaitList = ArrayDeque<DownloadInfo>()
     private var mDownloadListener: DownloadListener? = null
+    @Volatile
     private var mCurrentTask: DownloadInfo? = null
     private var mCurrentSpider: SpiderQueen? = null
+
+    /** The download currently being written, if any. Used to resolve what a notification tap refers to. */
+    val currentTask: DownloadInfo?
+        get() = mCurrentTask
 
     private val mutableNotifyFlow = MutableSharedFlow<DownloadInfo>(extraBufferCapacity = 1)
     val notifyFlow = mutableNotifyFlow.asSharedFlow()
