@@ -28,11 +28,13 @@ import androidx.compose.material3.ShapeDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -42,15 +44,36 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ehviewer.core.database.model.DownloadInfo
+import com.ehviewer.core.files.list
 import com.ehviewer.core.i18n.R
 import com.ehviewer.core.ui.component.CrystalCard
 import com.ehviewer.core.ui.component.GalleryListCardRating
 import com.ehviewer.core.ui.util.TransitionsVisibilityScope
 import com.ehviewer.core.ui.util.listThumbGenerator
+import com.ehviewer.core.util.withIOContext
 import com.hippo.ehviewer.EhDB
 import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.download.DownloadManager
+import com.hippo.ehviewer.download.downloadDir
+import com.hippo.ehviewer.spider.FileNameRegex
 import com.hippo.ehviewer.util.FileUtils
+
+/** Read-only check of this row's final folder; archive presence does not affect the result. */
+private fun DownloadInfo.hasLooseImagesForDisplay(): Boolean {
+    if (state != DownloadInfo.STATE_FINISH || dirname == null) return false
+    val dir = downloadDir ?: return false
+    val names: List<String> = runCatching {
+        if (dir.toString().startsWith('/')) {
+            (dir.toFile().list() ?: return false).asList()
+        } else {
+            // A directory picked through the system picker can be a content:// tree.
+            dir.list().map { it.name }
+        }
+    }.getOrNull() ?: return false
+    return names.any { name ->
+        name.matches(FileNameRegex) && name != "$gid.cbz" && name != "$gid.zip" && name != "$gid.cbz.tmp"
+    }
+}
 
 @Composable
 context(_: SharedTransitionScope, _: TransitionsVisibilityScope)
@@ -63,7 +86,7 @@ fun DownloadCard(
     info: DownloadInfo,
     selectMode: Boolean,
     showProgress: Boolean,
-    showPackIcon: Boolean = false,
+    packSettingEnabled: Boolean,
     modifier: Modifier = Modifier,
     interactionSource: MutableInteractionSource = remember { MutableInteractionSource() },
 ) = CrystalCard(modifier = modifier, onClick = onClick, onLongClick = onLongClick, interactionSource = interactionSource) {
@@ -90,6 +113,25 @@ fun DownloadCard(
         val stateFailed = stringResource(R.string.download_state_failed)
         val stateFailed2 = stringResource(R.string.download_state_failed_2, info.legacy)
         val downloadState by DownloadManager.collectDownloadState(info.gid)
+        var hasLooseImages by remember(info.gid) { mutableStateOf(false) }
+        // One read-only check when this row enters composition, not once per download state change.
+        var scanOnEnter by remember(info.gid) { mutableStateOf(true) }
+        LaunchedEffect(info.gid, packSettingEnabled, downloadState) {
+            if (!packSettingEnabled) {
+                hasLooseImages = false
+                return@LaunchedEffect
+            }
+            if (downloadState != DownloadInfo.STATE_FINISH) {
+                // Leaving FINISH cancels an in-flight scan and discards this row's result.
+                scanOnEnter = false
+                hasLooseImages = false
+                return@LaunchedEffect
+            }
+            if (!scanOnEnter) return@LaunchedEffect
+            // Consume the entry check before IO, so finishing a re-download here does not rescan.
+            scanOnEnter = false
+            hasLooseImages = withIOContext { info.hasLooseImagesForDisplay() }
+        }
         Column(modifier = Modifier.padding(start = 8.dp, top = 2.dp, end = 4.dp)) {
             Text(
                 text = EhUtils.getSuitableTitle(info),
@@ -165,7 +207,7 @@ fun DownloadCard(
                     )
                 }
                 Spacer(modifier = Modifier.weight(1f))
-                if (!selectMode && downloadState == DownloadInfo.STATE_FINISH && showPackIcon) {
+                if (!selectMode && downloadState == DownloadInfo.STATE_FINISH && packSettingEnabled && hasLooseImages) {
                     // Same callback as the original completed-download button. Archive handling stays
                     // in the existing download flow; this icon only triggers it.
                     IconButton(onClick = onStart, shapes = IconButtonDefaults.shapes()) {

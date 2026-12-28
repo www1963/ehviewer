@@ -33,7 +33,6 @@ import com.hippo.ehviewer.client.EhUrl.referer
 import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.client.exception.FatalException
 import com.hippo.ehviewer.client.exception.QuotaExceededException
-import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.util.displayString
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.decrementAndFetch
@@ -256,8 +255,6 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
                     logcat(it)
                 }
             }
-            // Let the read-only list icon recheck its final folder after the original clean-up attempt.
-            DownloadManager.notifyArchivePostProcessingFinished()
             queenScope.cancel()
         }
     }
