@@ -62,7 +62,6 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.fork.SwipeToDismissBox
 import androidx.compose.material3.fork.SwipeToDismissBoxState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -72,6 +71,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSerializable
@@ -88,8 +88,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import arrow.core.partially1
 import com.ehviewer.core.database.model.DownloadInfo
+import com.ehviewer.core.files.list
 import com.ehviewer.core.i18n.R
 import com.ehviewer.core.model.TagNamespace
 import com.ehviewer.core.ui.component.FAB_ANIMATE_TIME
@@ -123,8 +125,8 @@ import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.DownloadService
 import com.hippo.ehviewer.download.DownloadsFilterMode
 import com.hippo.ehviewer.download.SortMode
-import com.hippo.ehviewer.spider.DownloadPacker
-import com.hippo.ehviewer.spider.PackResult
+import com.hippo.ehviewer.download.downloadDir
+import com.hippo.ehviewer.spider.FileNameRegex
 import com.hippo.ehviewer.ui.DrawerHandle
 import com.hippo.ehviewer.ui.Screen
 import com.hippo.ehviewer.ui.confirmRemoveDownloadRange
@@ -142,16 +144,32 @@ import com.ramcosta.composedestinations.annotation.Destination
 import com.ramcosta.composedestinations.annotation.RootGraph
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch as launchIn
 import moe.tarsin.navigate
-import moe.tarsin.snackbar
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 
-/** How long the list must stay still before visible rows are probed for loose pages. */
+/** How long the list must stay still before visible rows are checked for loose pages. */
 private const val PROBE_SETTLE_MS = 250L
+
+/**
+ * Only inspect the finished item's final gallery folder; archives and temporary paths are not pages.
+ * Staying read-only: it never invokes the automatic archive or checks archive contents.
+ */
+private fun DownloadInfo.hasLooseImagesForDisplay(): Boolean {
+    if (state != DownloadInfo.STATE_FINISH || dirname == null) return false
+    val dir = downloadDir ?: return false
+    val names = runCatching { dir.list().map { it.name } }.getOrNull() ?: return false
+    return names.any { name ->
+        name.matches(FileNameRegex) && name != "$gid.cbz" && name != "$gid.zip" && name != "$gid.cbz.tmp"
+    }
+}
 
 /** Beyond this many rows, jump instead of animating through every intervening item. */
 private const val ANIMATE_SCROLL_MAX_DISTANCE = 50
@@ -169,7 +187,6 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
     var searchBarExpanded by rememberSaveable { mutableStateOf(false) }
     var searchBarOffsetY by remember { mutableIntStateOf(0) }
     val animateItems by Settings.animateItems.collectAsState()
-    var packSettingEnabled by remember { mutableStateOf(Settings.saveAsCbz.value) }
 
     var fabExpanded by remember { mutableStateOf(false) }
     var fabHidden by remember { mutableStateOf(false) }
@@ -245,9 +262,10 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
 
     val listState = rememberLazyListState()
     val gridState = rememberLazyStaggeredGridState()
-    var finishTick by remember { mutableIntStateOf(0) }
-    val packSuccess = stringResource(R.string.download_pack_success)
-    val packFailed = stringResource(R.string.download_pack_failed)
+    val packSettingEnabled by Settings.saveAsCbz.collectAsState()
+    var looseImages by remember { mutableStateOf(emptyMap<Long, Boolean>()) }
+    var probeRevision by remember { mutableIntStateOf(0) }
+    val probeScope = rememberCoroutineScope()
 
     fun switchLabel(label: String?) {
         Settings.recentDownloadLabel.value = label
@@ -258,7 +276,6 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
     // `list` is recreated whenever the filter changes, but the collector below is started once and
     // would otherwise keep the first instance forever.
     val currentList by rememberUpdatedState(list)
-    val packStates by DownloadPacker.states.collectAsState()
 
     LaunchedEffect(Unit) {
         // Collected as an event rather than read from a nav argument so it survives the moment
@@ -280,53 +297,63 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
         }
     }
 
-    LaunchedEffect(Unit) {
-        // Also clear on entering the list, and on either setting change: only in-flight packs retain
-        // their markers. A quick off/on pair still causes a fresh probe instead of reusing results.
-        Settings.saveAsCbz.valueFlow().collect { enabled ->
-            DownloadPacker.clearProbeCache()
-            packSettingEnabled = enabled
-            finishTick++
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        DownloadManager.notifyFlow.collect { info ->
-            if (info.state == DownloadInfo.STATE_FINISH) {
-                // A finished item may be a re-download of one previously probed; drop cached results
-                // so visible rows are re-examined, while packs in flight keep their spinner.
-                DownloadPacker.clearProbeCache()
-                finishTick++
-            }
-        }
-    }
-
-    LaunchedEffect(listState, packSettingEnabled) {
-        snapshotFlow {
-            val visible = if (!packSettingEnabled || gridView) {
-                emptyList<DownloadInfo>()
-            } else {
-                listState.layoutInfo.visibleItemsInfo.mapNotNull { item ->
-                    currentList.getOrNull(item.index)?.takeIf { it.state == DownloadInfo.STATE_FINISH && it.dirname != null }
+    // Read-only checks of the final folders visible in list mode. No archive task or archive
+    // result is owned here; tapping the icon calls the same callback as the original finished button.
+    LifecycleResumeEffect(packSettingEnabled, probeScope) {
+        val observerJob = probeScope.launchIn(start = CoroutineStart.LAZY) {
+            snapshotFlow {
+                val visible = if (!packSettingEnabled || gridView) {
+                    emptyList<DownloadInfo>()
+                } else {
+                    listState.layoutInfo.visibleItemsInfo.mapNotNull { item ->
+                        currentList.getOrNull(item.index)?.takeIf { it.state == DownloadInfo.STATE_FINISH && it.dirname != null }
+                    }
+                }
+                probeRevision to visible
+            }.collectLatest { (_, visible) ->
+                val visibleGids = visible.map { it.gid }.toSet()
+                looseImages = looseImages.filterKeys { it in visibleGids }
+                val pending = visible.filter { it.gid !in looseImages }
+                if (pending.isNotEmpty()) {
+                    delay(PROBE_SETTLE_MS)
+                    currentCoroutineContext().ensureActive()
+                    val checked = withIOContext {
+                        pending.map { info ->
+                            currentCoroutineContext().ensureActive()
+                            info.gid to if (info.state == DownloadInfo.STATE_FINISH) info.hasLooseImagesForDisplay() else false
+                        }.toMap()
+                    }
+                    currentCoroutineContext().ensureActive()
+                    looseImages = looseImages.filterKeys { it in visibleGids } + checked
                 }
             }
-            // Re-enabling revisits cached results as well; while off only in-flight markers can remain.
-            Triple(packSettingEnabled, finishTick, visible)
-        }.collectLatest { (enabled, _, visible) ->
-            if (!enabled) {
-                DownloadPacker.clearProbeCache()
-                return@collectLatest
-            }
-            delay(PROBE_SETTLE_MS)
-            val pending = visible.filter { DownloadPacker.states.value[it.gid] == null }
-            if (pending.isNotEmpty()) {
-                withIOContext { pending.forEach { DownloadPacker.probe(it) } }
+        }
+        val finishJob = probeScope.launchIn {
+            // A completed re-download or stop changes what is on disk. Any state change discards old
+            // results; the observer revisits the rows that are still visible.
+            DownloadManager.notifyFlow.collect { info ->
+                if (info.state == DownloadInfo.STATE_FINISH || info.state == DownloadInfo.STATE_WAIT || info.state == DownloadInfo.STATE_NONE) {
+                    looseImages = emptyMap()
+                    probeRevision++
+                }
             }
         }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose { DownloadPacker.clearProbeCache() }
+        val cleanupJob = probeScope.launchIn {
+            // Original download flow has finished its archive clean-up attempt (success or failure).
+            DownloadManager.archivePostProcessingFinished.collect {
+                looseImages = emptyMap()
+                probeRevision++
+            }
+        }
+        observerJob.start()
+        finishJob.start()
+        cleanupJob.start()
+        onPauseOrDispose {
+            observerJob.cancel()
+            finishJob.cancel()
+            cleanupJob.cancel()
+            looseImages = emptyMap()
+        }
     }
 
     LaunchedEffect(filterState) {
@@ -736,15 +763,7 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
                                 info = info,
                                 selectMode = selectMode,
                                 showProgress = showProgress,
-                                // Hiding all pack UI while the setting is off also covers an in-flight spinner.
-                                packState = if (packSettingEnabled) packStates[info.gid] else null,
-                                onPack = {
-                                    DownloadPacker.requestPack(info) { result ->
-                                        launch {
-                                            snackbar(if (result == PackResult.Packed) packSuccess else packFailed)
-                                        }
-                                    }
-                                },
+                                showPackIcon = packSettingEnabled && looseImages[info.gid] == true,
                                 modifier = Modifier.height(height),
                                 interactionSource = interactionSource,
                             )

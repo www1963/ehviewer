@@ -90,6 +90,14 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
         scrollRequestChannel.trySend(gid)
     }
 
+    /** Signals that the original download flow has completed its archive post-processing attempt. */
+    private val archivePostProcessingFinishedChannel = Channel<Unit>(Channel.CONFLATED)
+    val archivePostProcessingFinished: Flow<Unit> = archivePostProcessingFinishedChannel.receiveAsFlow()
+
+    fun notifyArchivePostProcessingFinished() {
+        archivePostProcessingFinishedChannel.trySend(Unit)
+    }
+
     // All download info list
     private val allInfoList = runAssertingNotMainThread { EhDB.getAllDownloadInfo() as MutableList }
 

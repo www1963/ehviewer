@@ -229,9 +229,6 @@
     <string name="download_state_downloaded">Downloaded</string>
     <string name="download_state_failed">Failed</string>
     <string name="download_state_failed_2">%d incomplete</string>
-    <string name="download_pack_cbz">Compress to CBZ</string>
-    <string name="download_pack_success">Packed to CBZ</string>
-    <string name="download_pack_failed">Not packed (incomplete or unreadable images); originals kept</string>
     <string name="download_state_finish">Done</string>
     <string name="stat_509_alert_title">509 Alert</string>
     <string name="stat_509_alert_text">Image limit has been reached. Please stop download and have a relax.</string>

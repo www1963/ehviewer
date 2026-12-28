@@ -1,0 +1,73 @@
+name: Releases
+
+on:
+  push:
+    tags:
+      - '*'
+
+env:
+  RUST_TOOLCHAIN: nightly-2026-10-07
+  RUST_TARGETS: aarch64-linux-android
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Free disk space
+        run: rm -rf $AGENT_TOOLSDIRECTORY
+
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version-file: .java-version
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ env.RUST_TARGETS }}
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./app/src/main/rust"
+
+      - name: CMake Cache
+        uses: actions/cache/restore@v5
+        with:
+          path: app/.cxx
+          key: cmake-
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: true
+
+      - name: Build
+        run: ./gradlew assembleDefaultRelease
+          -Prelease
+
+      - name: Rename Apk
+        run: |
+          mkdir release
+          mv app/build/outputs/apk/default/release/app-default-arm64-v8a-release.apk       release/EhViewer-${{ github.ref_name }}-arm64-v8a.apk
+          mv app/build/outputs/mapping/defaultRelease/mapping.txt                          release/EhViewer-${{ github.ref_name }}-mapping.txt
+          mv app/build/outputs/native-debug-symbols/defaultRelease/native-debug-symbols.zip release/EhViewer-${{ github.ref_name }}-native-debug-symbols.zip
+
+      - name: Releases
+        uses: softprops/action-gh-release@v3
+        with:
+          body: Bump Version
+          files: |
+            release/EhViewer-${{ github.ref_name }}-arm64-v8a.apk
+            release/EhViewer-${{ github.ref_name }}-mapping.txt
+            release/EhViewer-${{ github.ref_name }}-native-debug-symbols.zip

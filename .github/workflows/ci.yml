@@ -1,0 +1,170 @@
+name: CI
+
+# Manual only: start it from the Actions tab. This workflow only builds the arm64-v8a APK;
+# code-quality checks are separate manual-only workflows (format.yml, clippy.yml) so they do
+# not spend Actions minutes on every APK build.
+on:
+  workflow_dispatch:
+
+# If a build is already running for this branch, a newly started one replaces it.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: nightly-2026-10-07
+  # Keep the toolchain cache complete, including components/targets declared in rust-toolchain.toml.
+  RUST_TARGETS: aarch64-linux-android, x86_64-linux-android
+  RUST_COMPONENTS: rustfmt, clippy, rust-src
+
+jobs:
+  default:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version-file: .java-version
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      # The toolchain must be restored before rustup checks or installs it. The key is exact: never
+      # restore a different nightly/platform here. Only the pinned toolchain and its update hash
+      # are cached, not the runner's other preinstalled toolchains or settings.
+      - name: Restore Rust Toolchain
+        id: rust-toolchain-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.rustup/toolchains/${{ env.RUST_TOOLCHAIN }}-*
+            ~/.rustup/update-hashes/${{ env.RUST_TOOLCHAIN }}-*
+          key: rustup-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('rust-toolchain.toml') }}
+
+      # A hit is only a candidate: verify the binaries, sources, components and targets before
+      # trusting its file timestamps. A miss or failed check falls through to the normal installer.
+      - name: Verify Cached Rust Toolchain
+        id: rust-toolchain-check
+        if: steps.rust-toolchain-cache.outputs.cache-hit == 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          RUSTUP_AUTO_INSTALL: 0
+        run: |
+          set -euo pipefail
+          rustc +"$RUST_TOOLCHAIN" --version --verbose
+          cargo +"$RUST_TOOLCHAIN" --version
+          sysroot="$(rustc +"$RUST_TOOLCHAIN" --print sysroot)"
+          test -x "$sysroot/bin/clippy-driver"
+          test -x "$sysroot/bin/cargo-clippy"
+          test -x "$sysroot/bin/rustfmt"
+          test -x "$sysroot/bin/cargo-fmt"
+          test -d "$sysroot/lib/rustlib/src/rust/library/core"
+          test -d "$sysroot/lib/rustlib/src/rust/library/std"
+          installed_targets="$(rustup target list --installed --toolchain "$RUST_TOOLCHAIN")"
+          for target in ${RUST_TARGETS//,/ }; do
+            grep -Fxq "$target" <<< "$installed_targets"
+          done
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        if: steps.rust-toolchain-check.outputs.ready != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ env.RUST_TARGETS }}
+          components: ${{ env.RUST_COMPONENTS }}
+
+      # Setup Rust exports these when installing. Set them for the restored-and-verified path too.
+      - name: Configure Rust
+        shell: bash
+        run: |
+          rustup default "$RUST_TOOLCHAIN" --force-non-host
+          echo "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_ENV"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+          echo "CARGO_TERM_COLOR=always" >> "$GITHUB_ENV"
+
+      # Keep crate downloads warm here. The real compiler output is cached separately below:
+      # rust-cache's target pruning does not understand build-std's shared-sysroot artifacts.
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./app/src/main/rust"
+          shared-key: build-${{ runner.os }}
+          cache-targets: false
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      # CMake/Corrosion writes Cargo output to app/build/cargo (see CORROSION_CARGO_TARGET_DIR).
+      # Source changes still rebuild in Cargo; these keys deliberately track only the toolchain
+      # and native build inputs so dependency/std artifacts can be reused across source commits.
+      - name: Cargo Target Cache
+        uses: actions/cache@v5
+        with:
+          path: app/build/cargo
+          key: cargo-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('app/src/main/rust/Cargo.lock', 'app/src/main/rust/Cargo.toml', 'rust-toolchain.toml', 'app/src/main/cpp/CMakeLists.txt') }}
+          restore-keys: cargo-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+
+      # A new namespace intentionally starts without the old .cxx cache, which mixed Cargo output
+      # with C++ output. Cargo now has its own directory; this archive only holds CMake/C++ state.
+      - name: CMake Cache
+        uses: actions/cache@v5
+        with:
+          path: app/.cxx
+          key: cmake-v2-${{ hashFiles('rust-toolchain.toml', 'settings.gradle.kts', 'app/src/main/cpp/CMakeLists.txt', 'app/src/main/rust/Cargo.lock') }}
+          restore-keys: cmake-v2-
+
+      - name: Build
+        run: ./gradlew assembleDefaultRelease --profile
+
+      - name: Upload ARM64
+        uses: actions/upload-artifact@v7
+        with:
+          name: default-arm64-v8a-${{ github.sha }}
+          path: app/build/outputs/apk/default/release/app-default-arm64-v8a-release.apk
+
+      - name: Upload mapping
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: default-mapping-${{ github.sha }}
+          path: app/build/outputs/mapping/defaultRelease/*.txt
+
+      - name: Upload native debug symbols
+        uses: actions/upload-artifact@v7
+        with:
+          name: default-native-debug-symbols-${{ github.sha }}
+          path: app/build/outputs/native-debug-symbols/defaultRelease/native-debug-symbols.zip
+
+      - name: Upload Gradle profile
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: gradle-profile-${{ github.sha }}
+          path: build/reports/profile/*.html
+          if-no-files-found: warn
+
+      - name: Upload to CI Release
+        uses: ncipollo/release-action@v1
+        with:
+          allowUpdates: true
+          replacesArtifacts: true
+          tag: ci-build
+          name: CI Build
+          body: |
+            Automated CI build from commit ${{ github.sha }}
+
+            Branch: ${{ github.ref_name }}
+            Commit: ${{ github.sha }}
+          artifacts: |
+            app/build/outputs/apk/default/release/app-default-arm64-v8a-release.apk
+          token: ${{ github.token }}

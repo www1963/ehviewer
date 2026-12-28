@@ -14,7 +14,7 @@ plugins {
     alias(libs.plugins.baselineprofile)
 }
 
-val supportedAbis = arrayOf("arm64-v8a", "x86_64", "armeabi-v7a")
+val supportedAbis = arrayOf("arm64-v8a")
 
 android {
     splits {
@@ -23,8 +23,10 @@ android {
             reset()
             if (isRelease) {
                 include(*supportedAbis)
-                isUniversalApk = true
+                // A single-ABI build makes the universal APK an exact duplicate.
+                isUniversalApk = false
             } else {
+                // Debug keeps x86_64 so emulator runs skip ARM translation.
                 include("arm64-v8a", "x86_64")
             }
         }
@@ -47,9 +49,14 @@ android {
         commandLine = "git log -1 --format=%ct".split(' ')
     }.standardOutput.asText.get().trim()
 
-    val repoName = providers.exec {
+    val repoUrl = providers.exec {
         commandLine = "git remote get-url origin".split(' ')
-    }.standardOutput.asText.get().trim().removeSuffix(".git").removePrefix("https://codeberg.org/")
+    }.standardOutput.asText.get().trim()
+
+    val repoHost = Regex("""^(?:[a-z]+://)?(?:[^@/]+@)?([^/:]+)[/:]""").find(repoUrl)?.groupValues?.get(1) ?: "github.com"
+
+    // "owner/repo" out of https://host/owner/repo.git or git@host:owner/repo.git
+    val repoName = repoUrl.removeSuffix(".git").split('/', ':').takeLast(2).joinToString("/")
 
     val snapshot = !hasProperty("release")
 
@@ -66,10 +73,10 @@ android {
         buildConfigField("String", "COMMIT_SHA", "\"$commitSha\"")
         buildConfigField("long", "COMMIT_TIME", commitTime)
         buildConfigField("String", "REPO_NAME", "\"$repoName\"")
+        buildConfigField("String", "REPO_HOST", "\"$repoHost\"")
+        // ABI selection is driven by the splits block above; setting abiFilters as well
+        // is rejected when universal APKs are disabled.
         ndk {
-            if (isRelease) {
-                abiFilters.addAll(supportedAbis)
-            }
             debugSymbolLevel = "FULL"
         }
     }

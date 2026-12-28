@@ -46,9 +46,6 @@ import com.hippo.ehviewer.download.downloadLocation
 import com.hippo.ehviewer.download.tempDownloadDir
 import com.hippo.ehviewer.image.PathSource
 import com.hippo.ehviewer.jni.archiveFdBatch
-import com.hippo.ehviewer.jni.closeArchive
-import com.hippo.ehviewer.jni.getExtension
-import com.hippo.ehviewer.jni.openArchive
 import com.hippo.ehviewer.ktbuilder.diskCache
 import com.hippo.ehviewer.util.FileUtils
 import com.hippo.ehviewer.util.copyTo
@@ -305,73 +302,6 @@ class SpiderDen(val info: GalleryInfo) {
 
     suspend fun exportAsCbz(file: Path) = downloadDir!!.find(archiveName)?.sendTo(file) ?: archiveTo(file)
 
-    /**
-     * Packs the image files that are already sitting in [downloadDir] into `<gid>.cbz`, for items
-     * that were downloaded without archiving.
-     *
-     * Unlike [archiveTo] this does not consult `info.pages` or [getImageSource]: those describe an
-     * in-progress download whose images were fetched by index, while a finished loose-image folder
-     * only guarantees that its files are named `%08d.<ext>`. The archived set is therefore whatever
-     * is on disk, sorted naturally so page order matches the reader.
-     *
-     * Writes to a `.tmp` sibling first and only renames once the archive is complete, so an
-     * interrupted run can never leave a half-written `.cbz` that [DownloadInfo.archiveFile] would
-     * mistake for a finished one.
-     *
-     * @return true when a new archive was produced.
-     */
-    suspend fun archiveExistingImages(): Boolean {
-        val dir = downloadDir ?: return false
-        val archive = dir / archiveName
-        // Never overwrite an existing archive: okio's atomicMove deletes the target first, and a
-        // failed run would destroy a good archive.
-        if (archive.exists()) return false
-
-        val images = dir.list().filter { it.name.matches(FileNameRegex) }.sortedBy { it.name }
-        if (images.isEmpty()) return false
-
-        val temp = dir / "$archiveName$TEMP_SUFFIX"
-        return runCatching {
-            // A previous run may have been killed before its rename; the rw descriptor below does
-            // not truncate, so a stale partial archive would otherwise be carried into the new one.
-            temp.delete()
-            resourceScope {
-                val comicInfo = (dir / COMIC_INFO_FILE).takeIf { it.exists() }
-                // File descriptors stay open for the whole scope, i.e. until archiveFdBatch returns.
-                // A zero-byte page means a download wrote nothing; packing it would silently bake a
-                // corrupt page into the archive, so bail out here where the size is already known.
-                val imageFds = images.map { image ->
-                    val pfd = closeable { image.openFileDescriptor("r") }
-                    // A directory entry whose descriptor reports 0 bytes cannot be a real page.
-                    if (pfd.statSize <= 0) {
-                        logcat("archiveExistingImages") { "zero-byte page ${image.name} in $archiveName, aborting" }
-                    }
-                    require(pfd.statSize > 0) { "zero-byte image: ${image.name}" }
-                    pfd.fd to image.name
-                }
-                val entries = if (comicInfo != null) {
-                    imageFds + (closeable { comicInfo.openFileDescriptor("r") }.fd to COMIC_INFO_FILE)
-                } else {
-                    imageFds
-                }
-                closeable { temp.openFileDescriptor("rw") }.let { arcFd ->
-                    archiveFdBatch(
-                        entries.map { it.first }.toIntArray(),
-                        entries.map { it.second }.toTypedArray(),
-                        arcFd.fd,
-                        entries.size,
-                    )
-                }
-            }
-            temp moveTo archive
-            true
-        }.getOrElse {
-            logcat(it)
-            temp.delete()
-            false
-        }
-    }
-
     private suspend fun archiveTo(file: Path) = resourceScope {
         val comicInfo = closeable {
             val f = downloadDir!! / COMIC_INFO_FILE
@@ -424,46 +354,10 @@ private val sCache by lazy {
         maxSizeBytes(Settings.readCacheSize.value.coerceIn(320, 5120).toLong() * 1024 * 1024)
     }
 }
-internal const val TEMP_SUFFIX = ".tmp"
-
-/** Downloader-produced page filenames, e.g. `00000001.jpg`. Shared with [DownloadPacker]. */
+private const val TEMP_SUFFIX = ".tmp"
+/** Downloader-produced page filenames, e.g. `00000001.jpg`. Shared with the read-only archive icon probe. */
 internal val FileNameRegex = Regex("^\\d{8}\\.\\w{3,4}")
 private val FileHashRegex = Regex("/h/([0-9a-f]{40})")
-
-/** Extensions the native reader accepts. Mirrors `supportExt` in `app/src/main/cpp/archive.c`. */
-private val ArchivePlayableExtensions = setOf("jpeg", "jpg", "png", "gif", "webp", "bmp", "ico", "wbmp")
-
-/**
- * Checks that [archive] can actually be opened by the app's own archive reader and that it yields
- * at least [expectedImages] decodable pages.
- *
- * This goes through the same `openArchive`/`getExtension` path the reader uses, so a pass here means
- * the file will open in the app — the precondition for deleting the loose images packed into it.
- *
- * The entry count reported by [openArchive] is the number of *playable* entries only (the native
- * side filters through `archive_entry_is_playable`, so `ComicInfo.xml` is not counted) and has been
- * observed to differ from the raw file count, so it is used as a lower bound rather than an equality
- * check. Pixel-level integrity is not re-checked; the archive is CRC-protected by zip itself and was
- * just written from files that were already on disk.
- */
-suspend fun verifyArchive(archive: Path, expectedImages: Int): Boolean = runCatching {
-    archive.openFileDescriptor("r").use { pfd ->
-        val entries = openArchive(pfd.fd, pfd.statSize, true)
-        try {
-            if (entries < expectedImages) {
-                logcat("verifyArchive") { "only $entries playable entries, expected at least $expectedImages for ${archive.name}" }
-                return@runCatching false
-            }
-            // Every entry the reader exposes must be a format it can decode.
-            (0 until entries).all { getExtension(it).lowercase() in ArchivePlayableExtensions }
-        } finally {
-            closeArchive()
-        }
-    }
-}.getOrElse { throwable ->
-    logcat("verifyArchive", throwable)
-    false
-}
 
 fun perFilename(index: Int, extension: String = ""): String = "%08d.%s".format(index + 1, extension)
 
