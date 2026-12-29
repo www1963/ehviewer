@@ -236,6 +236,8 @@ class DownloadService :
     }
 
     override fun onFatal(error: FatalException) {
+        // Manager filters stale legacy callbacks; a failing new task reaches this local notification
+        // deliberately without stopping unrelated queued jobs.
         val (title, text) = when (error) {
             is IpBannedException -> R.string.error_ip_banned to error.message
             is InsufficientGpException -> R.string.insufficient_funds to error.message

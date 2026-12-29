@@ -254,6 +254,45 @@ object EhEngine {
         }
     }
 
+    /** Return the parsed gallery record; a successful HTTP response without this gid is not success. */
+    suspend fun getGalleryApiMetadata(gid: Long, token: String): GalleryApiParser.Item = ehRequest(EhUrl.apiUrl, EhUrl.getGalleryDetailUrl(gid, token), EhUrl.origin) {
+        jsonBody {
+            put("method", "gdata")
+            array("gidlist") {
+                addJsonArray {
+                    add(gid)
+                    add(token)
+                }
+            }
+            put("namespace", 1)
+        }
+    }.executeAndParseAs<GalleryApiParser.Result>().items.singleOrNull { it.gid == gid }
+        ?: throw IllegalStateException("Metadata response did not contain gallery $gid")
+    /** Metadata tokens are fetched only by the new task executor; a request without tokens is not success. */
+    /** Preview tokens are paginated like the detail screen. Fetch only the target and previous batch needed for this page. */
+    suspend fun getPageTokens(gid: Long, token: String, page: Int): Map<Int, String> {
+        require(page >= 0) { "Page index must not be negative" }
+        fun List<com.ehviewer.core.model.GalleryPreview>.tokens() = associate { it.position to it.pToken }.filterValues { it.isNotBlank() }
+        val first = getPreviewList(EhUrl.getGalleryDetailUrl(gid, token)).previews
+        val batchSize = first.size
+        val combined = first.tokens().toMutableMap()
+        if (page in combined || batchSize == 0) return combined
+        val targetBatch = page / batchSize
+        val queried = mutableSetOf(0)
+        if (queried.add(targetBatch)) {
+            val previews = getPreviewList(EhUrl.getGalleryDetailUrl(gid, token, targetBatch)).previews
+            combined.putAll(previews.tokens())
+        }
+        if (page > 0) {
+            val previousBatch = (page - 1) / batchSize
+            if (queried.add(previousBatch)) {
+                val previews = getPreviewList(EhUrl.getGalleryDetailUrl(gid, token, previousBatch)).previews
+                combined.putAll(previews.tokens())
+            }
+        }
+        return combined
+    }
+    suspend fun getPageTokensFromMpv(gid: Long, token: String): Map<Int, String> = getPTokenListFromMpv(gid, token).let { list -> buildMap { list.forEachIndexed { i, p -> if (p.isNotBlank()) put(i, p) } } }
     suspend fun getGalleryPage(url: String, gid: Long, token: String): GalleryPageParser.Result {
         val referer = EhUrl.getGalleryDetailUrl(gid, token)
         return ehRequest(url, referer).fetchUsingAsText(GalleryPageParser::parse)

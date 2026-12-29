@@ -53,6 +53,8 @@ import com.hippo.ehviewer.client.EhUrl
 import com.hippo.ehviewer.client.parser.GalleryDetailUrlParser
 import com.hippo.ehviewer.client.parser.ParserUtils
 import com.hippo.ehviewer.download.DownloadManager
+import com.hippo.ehviewer.download.isNewDownloadTask
+import com.hippo.ehviewer.spider.TaskStorage
 import com.hippo.ehviewer.download.downloadDir
 import com.hippo.ehviewer.download.downloadLocation
 import com.hippo.ehviewer.spider.COMIC_INFO_FILE
@@ -234,11 +236,18 @@ fun AnimatedVisibilityScope.DownloadScreen(navigator: DestinationsNavigator) = S
 
                 runSuspendCatching {
                     DownloadManager.downloadInfoList.parMapNotNull {
-                        if (it.state == DownloadInfo.STATE_FINISH && !it.isStable()) it else null
+                        if (it.state == DownloadInfo.STATE_FINISH && !it.isStable() && !it.isNewDownloadTask()) it else null
                     }.apply {
                         fillGalleryListByApi(this, EhUrl.referer)
-                        val toUpdate = parMap { di ->
-                            di.galleryInfo.also { SpiderDen(it, di.dirname!!).writeComicInfo(false) }
+                        // A new task owns both its committed ComicInfo digest and the eventual archive.
+                        // Never overwrite its XML through the legacy bulk-reload path; legacy rows keep
+                        // their original reload behavior. Check again at write time for a concurrent start.
+                        val toUpdate = parMapNotNull { di ->
+                            val dir = downloadLocation / requireNotNull(di.dirname)
+                            if (TaskStorage.hasNewTaskClaim(dir)) return@parMapNotNull null
+                            di.galleryInfo.also {
+                                if (!TaskStorage.hasNewTaskClaim(dir)) SpiderDen(it, di.dirname!!).writeComicInfo(false)
+                            }
                         }
                         EhDB.updateGalleryInfo(toUpdate)
                         launchSnackbar(string(R.string.settings_download_reload_metadata_successfully, toUpdate.size))
@@ -266,6 +275,9 @@ fun AnimatedVisibilityScope.DownloadScreen(navigator: DestinationsNavigator) = S
                             }
                         } ?: return null
                         val dirname = file.name
+                        // Restoring legacy records must never adopt, rewrite or clean up a new task's
+                        // owned directory, including a fully archived one.
+                        if (TaskStorage.hasNewTaskClaim(file)) return@runSuspendCatching null
                         if (DownloadManager.containDownloadInfo(gid)) {
                             // Restore download dir to avoid redownload
                             val dbdirname = EhDB.getDownloadDirname(gid)
@@ -288,10 +300,14 @@ fun AnimatedVisibilityScope.DownloadScreen(navigator: DestinationsNavigator) = S
                         launchSnackbar(RESTORE_COUNT_MSG(restoreDirCount))
                     } else {
                         val count = result.parMap {
-                            if (it.pages != 0) {
+                            if (it.pages != 0 && !TaskStorage.hasNewTaskClaim(downloadLocation / it.dirname)) {
                                 EhDB.putDownloadDirname(it.gid, it.dirname)
                                 DownloadManager.restoreDownload(it.galleryInfo, it.dirname)
-                                SpiderDen(it.galleryInfo, it.dirname).writeComicInfo(false)
+                                // If another start created a new task between listing and restore,
+                                // this legacy writer must not replace its committed XML.
+                                if (!TaskStorage.hasNewTaskClaim(downloadLocation / it.dirname)) {
+                                    SpiderDen(it.galleryInfo, it.dirname).writeComicInfo(false)
+                                }
                             }
                         }.size
                         launchSnackbar(RESTORE_COUNT_MSG(count + restoreDirCount))

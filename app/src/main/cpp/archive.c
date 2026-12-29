@@ -23,12 +23,16 @@
 #include <errno.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <stdint.h>
+#include <fcntl.h>
 
 #include <jni.h>
 #include <android/log.h>
 
 #include <archive.h>
 #include <archive_entry.h>
+#include <nettle/sha1.h>
 
 #define LOG_TAG "libarchive_wrapper"
 
@@ -487,4 +491,136 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_archiveFdBatch(JNIEnv *env, jclass clazz, 
     archive_entry_free(entry);
     archive_write_close(arc);
     archive_write_free(arc);
+}
+/* Bounded ZIP store writer. Source fds stay owned by the caller and are opened one at a time. */
+typedef struct {
+    struct archive *arc;
+    struct archive_entry *entry;
+    unsigned char *buffer;
+    int failed;
+} bounded_zip_writer;
+
+#define BOUNDED_ZIP_BUFFER_SIZE (128 * 1024)
+
+static void release_bounded_writer(bounded_zip_writer *ctx) {
+    if (!ctx) return;
+    if (ctx->entry) archive_entry_free(ctx->entry);
+    if (ctx->arc) archive_write_free(ctx->arc);
+    free(ctx->buffer);
+    free(ctx);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_hippo_ehviewer_jni_ArchiveKt_newZipWriter(JNIEnv *env, jclass clazz, jint arc_fd) {
+    EH_UNUSED(env);
+    EH_UNUSED(clazz);
+    bounded_zip_writer *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) return 0;
+    ctx->arc = archive_write_new();
+    ctx->entry = archive_entry_new();
+    ctx->buffer = malloc(BOUNDED_ZIP_BUFFER_SIZE);
+    if (!ctx->arc || !ctx->entry || !ctx->buffer) { release_bounded_writer(ctx); return 0; }
+    int rc = archive_write_set_format_zip(ctx->arc);
+    if (rc == ARCHIVE_OK) rc = archive_write_zip_set_compression_store(ctx->arc);
+    if (rc == ARCHIVE_OK) rc = archive_write_open_fd(ctx->arc, arc_fd);
+    if (rc != ARCHIVE_OK) {
+        LOGE("Create bounded ZIP writer failed: %s", archive_error_string(ctx->arc));
+        if (rc != ARCHIVE_OK) archive_write_free(ctx->arc), ctx->arc = NULL;
+        release_bounded_writer(ctx);
+        return 0;
+    }
+    return (jlong) (intptr_t) ctx;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_jni_ArchiveKt_writeZipEntry(JNIEnv *env, jclass clazz, jlong writer, jint source_fd, jstring entry_name, jlong expected_size, jstring expected_sha1) {
+    EH_UNUSED(clazz);
+    bounded_zip_writer *ctx = (bounded_zip_writer *) (intptr_t) writer;
+    if (!ctx || !ctx->arc || ctx->failed || expected_size <= 0) return JNI_FALSE;
+    const char *name = (*env)->GetStringUTFChars(env, entry_name, NULL);
+    const char *expected = (*env)->GetStringUTFChars(env, expected_sha1, NULL);
+    if (!name || !expected) {
+        if (name) (*env)->ReleaseStringUTFChars(env, entry_name, name);
+        if (expected) (*env)->ReleaseStringUTFChars(env, expected_sha1, expected);
+        ctx->failed = 1;
+        return JNI_FALSE;
+    }
+    bool ok = false;
+    struct stat st;
+    if (fstat(source_fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != expected_size) goto done;
+    archive_entry_clear(ctx->entry);
+    archive_entry_set_pathname(ctx->entry, name);
+    archive_entry_copy_stat(ctx->entry, &st);
+    archive_entry_set_filetype(ctx->entry, AE_IFREG);
+    archive_entry_set_size(ctx->entry, expected_size);
+    archive_entry_set_perm(ctx->entry, 0644);
+    if (archive_write_header(ctx->arc, ctx->entry) != ARCHIVE_OK) goto done;
+    struct sha1_ctx sha;
+    sha1_init(&sha);
+    la_int64_t total = 0;
+    bool eof = false;
+    while (!eof) {
+        ssize_t n = read(source_fd, ctx->buffer, BOUNDED_ZIP_BUFFER_SIZE);
+        if (n < 0) { if (errno == EINTR) continue; goto done; }
+        if (n == 0) { eof = true; break; }
+        if (total + n > expected_size) goto done;
+        sha1_update(&sha, (size_t) n, ctx->buffer);
+        total += n;
+        size_t offset = 0;
+        while (offset < (size_t) n) {
+            la_ssize_t written = archive_write_data(ctx->arc, ctx->buffer + offset, (size_t) n - offset);
+            if (written <= 0) goto done;
+            offset += (size_t) written;
+        }
+    }
+    if (total != expected_size) goto done;
+    uint8_t digest[SHA1_DIGEST_SIZE];
+    sha1_digest(&sha, digest);
+    static const char hex_digits[] = "0123456789abcdef";
+    char actual[2 * SHA1_DIGEST_SIZE + 1];
+    for (int i = 0; i < SHA1_DIGEST_SIZE; i++) {
+        actual[2 * i] = hex_digits[(digest[i] >> 4) & 0x0f];
+        actual[2 * i + 1] = hex_digits[digest[i] & 0x0f];
+    }
+    actual[2 * SHA1_DIGEST_SIZE] = '\0';
+    if (strlen(expected) != 2 * SHA1_DIGEST_SIZE || strcmp(actual, expected) != 0) goto done;
+    if (archive_write_finish_entry(ctx->arc) != ARCHIVE_OK) goto done;
+    ok = true;
+done:
+    if (!ok) {
+        ctx->failed = 1;
+        LOGE("Bounded ZIP entry failed: %s", archive_error_string(ctx->arc));
+    }
+    (*env)->ReleaseStringUTFChars(env, entry_name, name);
+    (*env)->ReleaseStringUTFChars(env, expected_sha1, expected);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_hippo_ehviewer_jni_ArchiveKt_abortZipWriter(JNIEnv *env, jclass clazz, jlong writer) {
+    EH_UNUSED(env);
+    EH_UNUSED(clazz);
+    // Only an unpublished, exclusively-owned staging file is ever given to this abort path.
+    // archive_write_fail marks the writer FATAL, so archive_write_free skips archive_write_close and
+    // never emits a misleading central directory for partial data. Freeing the writer still releases memory.
+    bounded_zip_writer *ctx = (bounded_zip_writer *) (intptr_t) writer;
+    if (ctx) {
+        if (ctx->arc) archive_write_fail(ctx->arc);
+        release_bounded_writer(ctx);
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_jni_ArchiveKt_finishZipWriter(JNIEnv *env, jclass clazz, jlong writer) {
+    EH_UNUSED(env);
+    EH_UNUSED(clazz);
+    bounded_zip_writer *ctx = (bounded_zip_writer *) (intptr_t) writer;
+    if (!ctx) return JNI_FALSE;
+    int close_result = ARCHIVE_FATAL;
+    if (!ctx->failed && ctx->arc) {
+        close_result = archive_write_close(ctx->arc);
+        if (close_result != ARCHIVE_OK) LOGE("Finalize bounded ZIP failed: %s", archive_error_string(ctx->arc));
+    }
+    release_bounded_writer(ctx);
+    return close_result == ARCHIVE_OK ? JNI_TRUE : JNI_FALSE;
 }

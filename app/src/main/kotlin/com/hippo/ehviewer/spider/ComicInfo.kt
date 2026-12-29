@@ -26,6 +26,8 @@ import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
+import kotlinx.io.asSource
+import kotlinx.io.buffered
 import net.devrieze.xmlutil.serialization.kxio.decodeFromSource
 import net.devrieze.xmlutil.serialization.kxio.encodeToSink
 import nl.adaptivity.xmlutil.XmlDeclMode
@@ -112,6 +114,12 @@ fun readComicInfo(file: Path): ComicInfo? = runCatching {
     file.read {
         xml.decodeFromSource<ComicInfo>(this)
     }
+}.getOrNull()
+
+/** Validate a newly staged or packed XML without touching its source file. */
+fun readComicInfoBytes(bytes: ByteArray): ComicInfo? = runCatching {
+    // kxio decodeFromSource requires a kotlinx.io Source, not java.io InputStream.
+    xml.decodeFromSource<ComicInfo>(bytes.inputStream().asSource().buffered())
 }.getOrNull()
 
 @Suppress("ktlint:standard:annotation")

@@ -273,7 +273,7 @@ class SpiderDen(val info: GalleryInfo) {
         }
     }
 
-    suspend fun archive() = saveAsCbz && downloadDir?.run {
+    suspend fun archive() = saveAsCbz && downloadDir?.takeUnless { TaskStorage.hasNewTaskClaim(it) }?.run {
         resolve(archiveName).let { file ->
             runCatching {
                 archiveTo(file)
@@ -287,7 +287,10 @@ class SpiderDen(val info: GalleryInfo) {
     // Postpone this to `SpiderQueen.stop` because files may still be in use by reader
     suspend fun postArchive(): Boolean {
         val dir = downloadDir
-        val archived = saveAsCbz && dir?.find(archiveName) != null
+        // A new-task directory is released only by its verified bounded writer. The legacy
+        // cleanup must never consume its pages merely because a final .cbz exists there.
+        if (dir == null || TaskStorage.hasNewTaskClaim(dir)) return false
+        val archived = saveAsCbz && dir.find(archiveName) != null
         if (archived) {
             dir.list().parMap(concurrency = 10) {
                 if (it.name.matches(FileNameRegex)) {
@@ -300,15 +303,32 @@ class SpiderDen(val info: GalleryInfo) {
         return archived
     }
 
-    suspend fun exportAsCbz(file: Path) = downloadDir!!.find(archiveName)?.sendTo(file) ?: archiveTo(file)
+    suspend fun exportAsCbz(file: Path) {
+        val dir = downloadDir!!
+        dir.find(archiveName)?.sendTo(file)?.let { return }
+        check(!TaskStorage.hasNewTaskClaim(dir)) { "This gallery's loose pages belong to a new download task; only its verified archive can be exported here" }
+        archiveTo(file)
+    }
 
     private suspend fun archiveTo(file: Path) = resourceScope {
+        val directory = requireNotNull(downloadDir) { "No legacy download directory" }
+        check(!TaskStorage.hasNewTaskClaim(directory)) { "Legacy writer cannot build into a new task directory" }
         val comicInfo = closeable {
-            val f = downloadDir!! / COMIC_INFO_FILE
+            // The legacy export must never create metadata in a new task. Existing legacy XML
+            // remains readable and is used unchanged; missing XML is generated only for legacy rows.
+            val f = directory / COMIC_INFO_FILE
             if (!f.exists()) {
                 writeComicInfo()
-            } else if (info.pages == 0) {
-                info.pages = readComicInfo(f)!!.pageCount
+                check(!TaskStorage.hasNewTaskClaim(directory)) { "Legacy metadata was not created in a new task directory" }
+            }
+            if (info.pages == 0) {
+                // Keep a non-null descriptor result for the resource scope. A null or invalid
+                // fallback metadata file aborts this legacy export before any pages are opened.
+                val metadata = checkNotNull(readComicInfo(f)) { "Cannot read legacy ComicInfo page count" }
+                info.pages = metadata.pageCount
+                // Check only after the fallback metadata read, never treat an arbitrary pre-existing
+                // file as permission to read/delete new-task pages.
+                check(!TaskStorage.hasNewTaskClaim(directory)) { "Legacy writer cannot archive a new task directory" }
             }
             f.openFileDescriptor("r")
         }
@@ -332,12 +352,15 @@ class SpiderDen(val info: GalleryInfo) {
 
     suspend fun writeComicInfo(fetchMetadata: Boolean = true) {
         downloadDir?.run {
+            // New-task XML is committed and digested by its manifest. The legacy writer must
+            // neither overwrite it nor issue its metadata request for that task.
+            if (TaskStorage.hasNewTaskClaim(this)) return@run
             resolve(COMIC_INFO_FILE).also {
                 if (info !is GalleryDetail && fetchMetadata) {
                     EhEngine.fillGalleryListByApi([info])
                 }
                 info.getComicInfo().apply {
-                    writeComicInfo(this, it)
+                    if (!TaskStorage.hasNewTaskClaim(this@run)) writeComicInfo(this, it)
                     DownloadManager.getDownloadInfo(gid)?.let { downloadInfo ->
                         downloadInfo.artistInfoList = DownloadArtist.from(gid, penciller.orEmpty())
                         EhDB.putDownloadArtist(gid, downloadInfo.artistInfoList)

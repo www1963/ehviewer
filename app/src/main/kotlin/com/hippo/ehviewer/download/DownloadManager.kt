@@ -46,6 +46,10 @@ import com.hippo.ehviewer.EhDB
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.client.exception.FatalException
 import com.hippo.ehviewer.spider.COMIC_INFO_FILE
+import com.hippo.ehviewer.spider.NewDownloadExecutor
+import com.hippo.ehviewer.spider.TaskStorage
+import com.hippo.ehviewer.util.displayString
+import kotlinx.coroutines.CancellationException
 import com.hippo.ehviewer.spider.SpeedTracker
 import com.hippo.ehviewer.spider.SpiderQueen
 import com.hippo.ehviewer.spider.SpiderQueen.Companion.SPIDER_INFO_FILENAME
@@ -58,7 +62,10 @@ import com.hippo.ehviewer.util.AppConfig
 import com.hippo.ehviewer.util.insertWith
 import com.hippo.ehviewer.util.runAssertingNotMainThread
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -66,7 +73,9 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.transform
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import logcat.LogPriority
@@ -110,7 +119,35 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
     private var mDownloadListener: DownloadListener? = null
     @Volatile
     private var mCurrentTask: DownloadInfo? = null
+    @Volatile
     private var mCurrentSpider: SpiderQueen? = null
+    @Volatile
+    private var mCurrentNewJob: Job? = null
+    @Volatile
+    private var mCurrentNewExecutor: NewDownloadExecutor? = null
+
+    @Volatile
+    private var mCurrentArchivePublished = false
+
+    // A cancelled new-task job may still be finishing non-cancellable cleanup of its own private
+    // staging files. Keep it here until a later dispatch of that gid has joined it, so a quick
+    // retry never runs a second executor against the same manifest and source files concurrently.
+    // A single gid may have multiple cancelled jobs awaiting their finalizers. Key by unique id.
+    private var nextRetiringId = 0L
+    private val mRetiringNewJobs = mutableMapOf<Long, Job>()
+    // Guarded by mutex: no second dequeue bypasses an in-flight unlocked join.
+    private var mRetireWaiterActive = false
+
+    fun isActiveLegacyTask(): Boolean = mCurrentTask != null && mCurrentNewJob == null && mCurrentNewExecutor == null && mCurrentSpider != null
+
+    /** Snapshot for UI/error routing, not a persistence mechanism. */
+    fun isOwnedByNewTask(gid: Long): Boolean {
+        val current = mCurrentTask ?: return false
+        if (current.gid != gid) return false
+        mCurrentNewJob?.let { return true }
+        val dir = current.dirname ?: return false
+        return runCatching { TaskStorage.hasNewTaskClaim(TaskStorage.dirOf(current, dir)) }.getOrDefault(false)
+    }
 
     /** The download currently being written, if any. Used to resolve what a notification tap refers to. */
     val currentTask: DownloadInfo?
@@ -120,7 +157,6 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
     val notifyFlow = mutableNotifyFlow.asSharedFlow()
 
     private val mutex = Mutex()
-
     private val sortMutex = Mutex()
     private val sortMode
         get() = SortMode.from(Settings.downloadSortMode.value)
@@ -157,108 +193,385 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
     }
 
     private suspend fun ensureDownload() {
-        mutex.withLock {
-            if (mCurrentTask != null) {
-                // Only one download
-                return
-            }
+        // Starting a lazy job is done only after releasing the mutex. The new task body acquires the
+        // same mutex itself, so starting it inline here would deadlock a non-reentrant coroutine Mutex.
+        val queued = mutex.withLock { ensureDownloadLocked() }
+        queued?.start()
+    }
 
-            // Get download from wait list
-            if (!mWaitList.isEmpty()) {
-                val info = mWaitList.removeFirst()
-                mCurrentTask = info
-                with(info) {
-                    archiveFile?.let {
-                        return onFinish(pages, pages, pages, failed = false)
+    // Caller holds mutex for this dequeue/dispatch/handoff transaction. Returns a LAZY job to start
+    // after unlocking; all other paths return null.
+    private suspend fun ensureDownloadLocked(): Job? {
+        if (mCurrentTask != null) return null
+        // Retiring executors are joined ONLY outside manager.mutex. An old callback may need that
+        // mutex before its job can settle, so waiting here under the lock could deadlock the queue.
+        // Keep the retired handles and a single waiter gate until the join has actually finished,
+        // otherwise a second dequeue could race past the not-yet-started waiter and overlap cleanup.
+        if (mWaitList.isNotEmpty() && mRetiringNewJobs.isNotEmpty()) {
+            if (mRetireWaiterActive) return null
+            val retiring = mRetiringNewJobs.values.toList()
+            mRetireWaiterActive = true
+            return launch(start = CoroutineStart.LAZY) {
+                try {
+                    for (job in retiring) job.join()
+                } finally {
+                    withContext(NonCancellable) {
+                        mutex.withLock {
+                            mRetiringNewJobs.entries.removeAll { (_, value) -> value in retiring }
+                            mRetireWaiterActive = false
+                        }
                     }
-                    state = DownloadInfo.STATE_DOWNLOAD
-                    speed = -1
-                    remaining = -1
-                    total = -1
-                    finished = 0
-                    downloaded = 0
-                    legacy = -1
                 }
-                val spider = SpiderQueen.obtainSpiderQueen(info, SpiderQueen.MODE_DOWNLOAD)
-                mCurrentSpider = spider
-                spider.addOnSpiderListener(this)
-                // Update in DB
-                EhDB.putDownloadInfo(info)
-                // Start speed count
-                mSpeedReminder.start()
-                // Notify start downloading
-                mDownloadListener?.onStart(info)
-                // Notify state update
-                mutableNotifyFlow.emit(info)
+                ensureDownload()
             }
         }
+        run {
+            if (mWaitList.isEmpty()) return null
+            val info = mWaitList.removeFirst()
+            mCurrentTask = info
+            mCurrentNewJob = null
+            mCurrentNewExecutor = null
+            mCurrentSpider = null
+            mCurrentArchivePublished = false
+            // Imported/restored legacy rows may carry an unsafe directory component. They must
+            // never escape the selected download root or enter a destructive new-task helper.
+            val validName = TaskStorage.isSafeDirname(info.dirname)
+            val taskDir = if (validName) info.dirname?.let { TaskStorage.dirOf(info, it) } else null
+            val localDirectory = taskDir != null && taskDir.toString().startsWith('/')
+            // A row created by this start flow already owns its durable new-task manifest. Rows
+            // restored/imported without such a manifest stay on their legacy path; a damaged claim
+            // is surfaced as a failure and never silently converted to a new or legacy task.
+            val hasClaim = localDirectory && withContext(Dispatchers.IO) { TaskStorage.hasNewTaskClaim(taskDir!!) }
+            val newTask = localDirectory && withContext(Dispatchers.IO) { TaskStorage.ownsNewTask(taskDir!!, info.gid) }
+            val damagedNewTask = hasClaim && !newTask
+            with(info) {
+                if (!newTask) {
+                    // Legacy invalid directory names keep their original reader/extraction behavior,
+                    // but are never fed an unsafe filename to a filesystem delete operation.
+                    val archive = if (localDirectory) archiveFile else null
+                    if (archive != null) {
+                        info.total = info.pages
+                        info.finished = info.pages
+                        info.downloaded = info.pages
+                        info.legacy = 0
+                        info.state = DownloadInfo.STATE_FINISH
+                        EhDB.putDownloadInfo(info)
+                        mDownloadListener?.onFinish(info)
+                        mutableNotifyFlow.emit(info)
+                        // Classic archives keep their legacy shortcut; only genuine new tasks or
+                        // damaged new-task manifests enter the new executor.
+                        mCurrentTask = null
+                        return if (!mWaitList.isEmpty()) {
+                            // This classic archive shortcut remains legacy-only.
+                            ensureDownloadLocked()
+                        } else null
+                    }
+                }
+                state = DownloadInfo.STATE_DOWNLOAD
+                speed = -1
+                remaining = -1
+                total = -1
+                finished = 0
+                downloaded = 0
+                legacy = -1
+            }
+            if (newTask || damagedNewTask) {
+                // New tasks always use the new executor. A damaged new manifest never falls back to legacy archive shortcuts.
+                if (newTask) info.legacy = 0
+                EhDB.putDownloadInfo(info)
+                mSpeedReminder.start()
+                mDownloadListener?.onStart(info)
+                mutableNotifyFlow.emit(info)
+                // The job must not start before its handle is published to the queue state.
+                val job = launch(start = CoroutineStart.LAZY) { launchNewTask(info, newTask) }
+                mCurrentNewJob = job
+                return job
+            }
+            val spider = SpiderQueen.obtainSpiderQueen(info, SpiderQueen.MODE_DOWNLOAD)
+            mCurrentSpider = spider
+            spider.addOnSpiderListener(this)
+            EhDB.putDownloadInfo(info)
+            mSpeedReminder.start()
+            mDownloadListener?.onStart(info)
+            mutableNotifyFlow.emit(info)
+        }
+        return null
+    }
+    private suspend fun launchNewTask(info: DownloadInfo, valid: Boolean) {
+        // DownloadManager is itself a CoroutineScope: unqualified coroutineContext resolves to its
+        // root member Job, not this launched child. Use the actual coroutine context or ownership
+        // comparisons against mCurrentNewJob will always fail and no new task can execute or finish.
+        val ownJob = currentCoroutineContext()[Job] ?: error("New download job has no Job context")
+        // Retained outside the branch so the outer catch can read the executor's final durable
+        // snapshot; a local declared inside `if (launchExecutor)` is out of scope in that handler.
+        var executor: NewDownloadExecutor? = null
+        try {
+            var accepted = false
+            val launchExecutor = mutex.withLock {
+                if (mCurrentTask === info && mCurrentNewJob === ownJob) {
+                    if (!valid) {
+                        info.state = DownloadInfo.STATE_FAILED
+                        info.error = "New task manifest is missing or damaged; existing files were kept"
+                        EhDB.putDownloadInfo(info)
+                        mutableNotifyFlow.tryEmit(info)
+                        mDownloadListener?.onFinish(info)
+                    } else accepted = true
+                }
+                accepted && isActive && !ownJob.isCancelled
+            }
+            if (launchExecutor) {
+                // Both a validated new-task manifest and a fresh task directory enter the executor.
+                // awaitReady creates the one-time manifest/marker for a fresh local directory.
+                val created = NewDownloadExecutor(info, this@DownloadManager)
+                executor = created
+                val published = mutex.withLock {
+                    if (mCurrentTask === info && mCurrentNewJob === ownJob && isActive && !ownJob.isCancelled) {
+                        mCurrentNewExecutor = executor
+                        true
+                    } else false
+                }
+                if (published) created.run { e ->
+                    // The executor sets these flags only after its staged archive is verified and
+                    // reconciled as ours. Passing that proof separately lets a post-publication
+                    // cleanup/bookkeeping problem remain a successful download, while a builder
+                    // failure (whose flags stay false) is reported as failed.
+                    val snapshot = latestSnapshot()
+                    val archivePublished = snapshot.archivePublished && snapshot.ownArchive && snapshot.archiveRequested && snapshot.committed.size == snapshot.pages
+                    // A manifest publication flag with a failure can mean final archive identity
+                    // was not confirmed. Only an already verified archive reported without failure is
+                    // permitted to keep this row successful.
+                    if (archivePublished && e == null) {
+                        withContext(NonCancellable) {
+                            mutex.withLock {
+                                if (mCurrentTask === info && mCurrentNewJob === ownJob) mCurrentArchivePublished = true
+                            }
+                        }
+                    }
+                    onNewTaskFinished(info, ownJob, e)
+                }
+            }
+        } catch (e: CancellationException) {
+            // Pause already reported the state; finally only releases this job if it still owns the queue.
+        } catch (e: Throwable) {
+            // A normal idle/cancelled owner is excluded; for an owned wrapper failure hold the returned
+            // lazy job until the manager lock is released, exactly as in onNewTaskFinished.
+            var nextAfterFailure: Job? = null
+            withContext(NonCancellable) {
+                mutex.withLock {
+                    if (mCurrentTask === info && mCurrentNewJob === ownJob) {
+                        logcat(TAG, e)
+                        // An exception after confirmed publication cannot undo that successful download.
+                        // A boolean snapshot or an earlier memo alone does not prove the final
+                        // file is still present and intact. Confirm it using the same actual size/SHA
+                        // and ownership proof as the executor before keeping this row successful.
+                        val snapshot = executor?.latestSnapshot()
+                        val candidate = mCurrentArchivePublished || snapshot?.let { s -> s.archivePublished && s.ownArchive && s.archiveRequested && s.committed.size == s.pages } == true
+                        val archivePublished = candidate && snapshot != null && TaskStorage.isSafeDirname(info.dirname) && withContext(Dispatchers.IO) {
+                            runCatching { TaskStorage.archivePublishedByTask(TaskStorage.dirOf(info, requireNotNull(info.dirname)), snapshot) }.getOrDefault(false)
+                        }
+                        info.error = if (archivePublished) null else e.displayString()
+                        info.state = if (archivePublished) DownloadInfo.STATE_FINISH else DownloadInfo.STATE_FAILED
+                        mCurrentArchivePublished = false
+                        mCurrentTask = null
+                        mCurrentNewJob = null
+                        mCurrentNewExecutor = null
+                        mSpeedReminder.stop()
+                        EhDB.putDownloadInfo(info)
+                        if (!archivePublished && e is FatalException) mDownloadListener?.onFatal(e)
+                        mDownloadListener?.onFinish(info)
+                        mutableNotifyFlow.tryEmit(info)
+                        // Hand the queue to the next item even when the wrapper, rather than executor.run,
+                        // consumed the exception. The finally sees no current owner and will not repeat this.
+                        nextAfterFailure = ensureDownloadLocked()
+                    }
+                }
+            }
+            nextAfterFailure?.start()
+        } finally {
+            // If pause/stop already atomically cleared ownership, keep this tail lock-free: the
+            // dispatcher may now be joining this retiring job while holding the manager mutex.
+            val current = if (mCurrentTask !== info || mCurrentNewJob !== ownJob) false else mutex.withLock {
+                if (mCurrentTask === info && mCurrentNewJob === ownJob) {
+                    mCurrentTask = null
+                    mCurrentNewJob = null
+                    mCurrentNewExecutor = null
+                    mCurrentArchivePublished = false
+                    mSpeedReminder.stop()
+                    // Normally onNewTaskFinished already sent the one completion notification; a
+                    // cancellation that slipped past executor completion still needs a final state.
+                    if (info.state == DownloadInfo.STATE_DOWNLOAD) {
+                        info.state = DownloadInfo.STATE_NONE
+                        EhDB.putDownloadInfo(info)
+                        mDownloadListener?.onCancel(info)
+                        mutableNotifyFlow.tryEmit(info)
+                    }
+                    true
+                } else false
+            }
+            if (current) {
+                withContext(NonCancellable) { ensureDownload() }
+            }
+        }
+    }
+
+    // Direct progress sinks for the new executor. Call them only under the manager coroutine mutex or
+    // from the executor coroutine; never mix JVM synchronized(mutex) with coroutine mutex.withLock.
+    suspend fun onNewTaskPages(info: DownloadInfo, pages: Int) {
+        withContext(NonCancellable) {
+            mutex.withLock {
+                if (mCurrentTask !== info || mCurrentNewJob == null) return@withLock
+                info.total = pages
+                mutableNotifyFlow.tryEmit(info)
+            }
+        }
+    }
+
+    suspend fun onNewTaskPageProgress(info: DownloadInfo, index: Int, contentLength: Long, received: Long, bytes: Int) {
+        mutex.withLock {
+            if (mCurrentTask !== info || mCurrentNewJob == null) return@withLock
+            val token = mSpeedReminder.activeToken() ?: return@withLock
+            // Keep recording in the manager transaction. stop() clears the generation under the same
+            // lock, so a late callback cannot update the successor's samples or speed tracker.
+            mSpeedReminder.record(token, index, contentLength, received, bytes)
+        }
+    }
+
+    // Must be called without holding mutex/stateLock. A pause or finish may remove ownership while an older
+    // page was finalising; a non-owner must not update the next task's progress or metrics.
+    private suspend fun sendNewTaskPageProgress(info: DownloadInfo, index: Int, finished: Int, total: Int, failed: Boolean) {
+        var owned = false
+        mutex.withLock {
+            owned = mCurrentTask === info && mCurrentNewJob != null
+            if (owned) {
+                // A newer successful page can emit before this older callback arrives. Committed progress
+                // is monotonic for the same attempt; don't visually roll it back while metadata is total.
+                info.finished = maxOf(info.finished, finished)
+                info.downloaded = maxOf(info.downloaded, finished)
+                info.total = total
+                mSpeedReminder.activeToken()?.let { token -> mSpeedReminder.done(token, index) }
+            }
+        }
+        if (!owned) return
+        if (!failed) mDownloadListener?.onDownload(info)
+        mutableNotifyFlow.tryEmit(info)
+    }
+
+    suspend fun onNewTaskPageSucceeded(info: DownloadInfo, index: Int, finished: Int, total: Int) {
+        sendNewTaskPageProgress(info, index, finished, total, failed = false)
+    }
+
+    suspend fun onNewTaskPageFailed(info: DownloadInfo, index: Int, error: String?, finished: Int, total: Int) {
+        sendNewTaskPageProgress(info, index, finished, total, failed = true)
+    }
+
+    suspend fun onNewTaskFinished(info: DownloadInfo, ownJob: Job?, failure: Throwable?) {
+        // ownJob was captured before any NonCancellable context. The Job in that inner context is the
+        // NonCancellable singleton, not our launch handle, and cannot be compared with mCurrentNewJob.
+        val finalized = withContext(NonCancellable) {
+            mutex.withLock {
+                if (mCurrentTask !== info || mCurrentNewJob !== ownJob) return@withLock false
+                // Published archives remain a successful download even when release or bookkeeping is
+                // waiting for an idempotent retry. The separate final state on success is not a rollback.
+                val archivePublished = mCurrentArchivePublished
+                mCurrentArchivePublished = false
+                mCurrentTask = null
+                mCurrentNewJob = null
+                mCurrentNewExecutor = null
+                mSpeedReminder.stop()
+                val succeeded = failure == null || archivePublished
+                info.state = if (succeeded) DownloadInfo.STATE_FINISH else DownloadInfo.STATE_FAILED
+                info.error = if (succeeded) null else failure?.displayString()
+                EhDB.putDownloadInfo(info)
+                if (!succeeded && failure is FatalException) {
+                    // Same local fatal notice, but never call the legacy global stop callback.
+                    mDownloadListener?.onFatal(failure)
+                }
+                mDownloadListener?.onFinish(info)
+                mutableNotifyFlow.tryEmit(info)
+                true
+            }
+        }
+        if (!finalized) return
+        ensureDownload()
     }
 
     suspend fun startDownload(galleryInfo: BaseGalleryInfo, label: String?) {
-        if (mCurrentTask?.gid == galleryInfo.gid) {
-            // It is current task
-            return
+        // Register a wait-list row under the same coroutine mutex used by all queue transitions.
+        // A new LAZY job is started only after releasing the lock so the executor can acquire it.
+        val queued = mutex.withLock { startDownloadLocked(galleryInfo, label) }
+        queued?.start()
+    }
+
+    private suspend fun startDownloadLocked(galleryInfo: BaseGalleryInfo, label: String?): Job? {
+        if (mCurrentTask?.gid == galleryInfo.gid) return null
+        val existing = mAllInfoMap[galleryInfo.gid]
+        if (existing != null) {
+            if (existing.state == DownloadInfo.STATE_WAIT) return null
+            existing.state = DownloadInfo.STATE_WAIT
+            mWaitList.add(existing)
+            EhDB.putDownloadInfo(existing)
+            mutableNotifyFlow.emit(existing)
+            return ensureDownloadLocked()
         }
-
-        // Check in download list
-        var info = mAllInfoMap[galleryInfo.gid]
-        if (info != null) { // Get it in download list
-            if (info.state != DownloadInfo.STATE_WAIT) {
-                // Set state DownloadInfo.STATE_WAIT
-                info.state = DownloadInfo.STATE_WAIT
-                // Add to wait list
-                mWaitList.add(info)
-                // Update in DB
-                EhDB.putDownloadInfo(info)
-                // Notify state update
-                mutableNotifyFlow.emit(info)
-                // Make sure download is running
-                ensureDownload()
-            }
-        } else {
-            // It is new download info
-            info = DownloadInfo(galleryInfo.asEntity(), galleryInfo.downloadDirname())
-            info.label = label
-            info.state = DownloadInfo.STATE_WAIT
-            // Add to all download list and map
-            sortMutex.withLock {
-                allInfoList.insertWith(info, sortMode.comparator())
-            }
-            mAllInfoMap[galleryInfo.gid] = info
-
-            // Add to wait list
-            mWaitList.add(info)
-
-            // Save to
-            EhDB.putDownloadInfo(info)
-
-            // Notify
-            mutableNotifyFlow.emit(info)
-            // Make sure download is running
-            ensureDownload()
-
-            // Add it to history
-            EhDB.putHistoryInfo(info)
+        // Reserve the real folder name while all queue/row mutations are serialized.
+        val dirname = galleryInfo.downloadDirname()
+        val info = DownloadInfo(galleryInfo.asEntity(), dirname)
+        info.label = label
+        info.state = DownloadInfo.STATE_WAIT
+        // Reserve the durable META manifest now, while the row is being created and before it is
+        // persisted or queued. The original CBZ choice is captured here even if dispatch is delayed
+        // or the process stops before dequeue. Existing legacy files are never claimed.
+        val taskDir = if (TaskStorage.isSafeDirname(dirname)) TaskStorage.dirOf(info, dirname) else null
+        if (taskDir == null) {
+            logcat(TAG, IllegalStateException("Invalid gallery directory name; nothing was queued or changed"))
+            return null
         }
+        if (taskDir.toString().startsWith('/')) {
+            val admitted = withContext(Dispatchers.IO) {
+                // A different task or pre-existing files at this directory cannot become a fresh new
+                // task. Keep the row out of the queue; never hand those files to the legacy downloader.
+                runCatching {
+                    if (TaskStorage.freshCreationBlocked(taskDir, info.gid)) {
+                        false
+                    } else {
+                        TaskStorage.initFresh(taskDir, info.gid, info.token, info.pages, Settings.saveAsCbz.value)
+                    }
+                }.getOrElse { e -> logcat(TAG, e); false }
+            }
+            if (!admitted) {
+                // Discard only the filename this call may have assigned. Nothing was inserted, no
+                // task manifest was created and the other task's directory/files were not changed.
+                if (EhDB.getDownloadDirname(info.gid) == dirname) EhDB.removeDownloadDirname(info.gid)
+                logcat(TAG, LogPriority.WARN) { "Download directory is owned by another task or contains existing files: $dirname (gid=${info.gid})" }
+                return null
+            }
+        }
+        sortMutex.withLock { allInfoList.insertWith(info, sortMode.comparator()) }
+        mAllInfoMap[info.gid] = info
+        mWaitList.add(info)
+        EhDB.putDownloadInfo(info)
+        mutableNotifyFlow.emit(info)
+        val queued = ensureDownloadLocked()
+        // Complete the legacy history record while the lock is held, before the new job is started.
+        EhDB.putHistoryInfo(info)
+        return queued
     }
 
     suspend fun startRangeDownload(gidList: LongArray) {
-        val updateList = gidList.mapNotNull { mAllInfoMap[it] }
-            .filter {
-                when (it.state) {
-                    DownloadInfo.STATE_NONE, DownloadInfo.STATE_FAILED, DownloadInfo.STATE_FINISH -> true
-                    else -> false
-                }
+        val queued = mutex.withLock {
+            val updateList = gidList.mapNotNull { mAllInfoMap[it] }.filter {
+                it.state == DownloadInfo.STATE_NONE || it.state == DownloadInfo.STATE_FAILED || it.state == DownloadInfo.STATE_FINISH
             }
-        if (updateList.isNotEmpty()) {
-            updateList.onEach {
-                it.state = DownloadInfo.STATE_WAIT
-                EhDB.putDownloadInfo(it)
-                mutableNotifyFlow.emit(it)
+            if (updateList.isEmpty()) return@withLock null
+            for (item in updateList) {
+                item.state = DownloadInfo.STATE_WAIT
+                EhDB.putDownloadInfo(item)
+                mutableNotifyFlow.emit(item)
             }
             mWaitList.addAll(updateList)
-            ensureDownload()
+            ensureDownloadLocked()
         }
+        queued?.start()
     }
 
     @Stable
@@ -280,42 +593,38 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
     }.collectAsState(transform(info)).value
 
     suspend fun startAllDownload() {
-        val updateList = sortMutex.withLock {
-            allInfoList.filter {
-                when (it.state) {
-                    DownloadInfo.STATE_NONE, DownloadInfo.STATE_FAILED -> true
-                    else -> false
-                }
+        val queued = mutex.withLock {
+            val updateList = sortMutex.withLock {
+                allInfoList.filter { it.state == DownloadInfo.STATE_NONE || it.state == DownloadInfo.STATE_FAILED }
             }
-        }
-        if (updateList.isNotEmpty()) {
-            updateList.onEach {
-                it.state = DownloadInfo.STATE_WAIT
-                EhDB.putDownloadInfo(it)
-                mutableNotifyFlow.emit(it)
+            if (updateList.isEmpty()) return@withLock null
+            for (item in updateList) {
+                item.state = DownloadInfo.STATE_WAIT
+                EhDB.putDownloadInfo(item)
+                mutableNotifyFlow.emit(item)
             }
             mWaitList.addAll(updateList)
-            ensureDownload()
+            ensureDownloadLocked()
         }
+        queued?.start()
     }
 
-    suspend fun addDownload(downloadInfoList: List<DownloadInfo>) = sortMutex.withLock {
-        val comparator = sortMode.comparator()
-        downloadInfoList.forEach { info ->
-            if (containDownloadInfo(info.gid)) return@forEach
-
-            // Ensure download state
-            if (DownloadInfo.STATE_WAIT == info.state || DownloadInfo.STATE_DOWNLOAD == info.state) {
-                info.state = DownloadInfo.STATE_NONE
+    suspend fun addDownload(downloadInfoList: List<DownloadInfo>) {
+        // Import is serialized with dequeue/delete as well as list sorting. A queued row is never reset to NONE.
+        mutex.withLock {
+            sortMutex.withLock {
+                val comparator = sortMode.comparator()
+                for (info in downloadInfoList) {
+                    if (containDownloadInfo(info.gid)) continue
+                    if (info.state == DownloadInfo.STATE_WAIT || info.state == DownloadInfo.STATE_DOWNLOAD) {
+                        info.state = DownloadInfo.STATE_NONE
+                    }
+                    allInfoList.insertWith(info, comparator)
+                    mAllInfoMap[info.gid] = info
+                    EhDB.putDownloadInfo(info)
+                    EhDB.putDownloadArtist(info.gid, info.artistInfoList)
+                }
             }
-
-            // Add to all download list and map
-            allInfoList.insertWith(info, comparator)
-            mAllInfoMap[info.gid] = info
-
-            // Save to
-            EhDB.putDownloadInfo(info)
-            EhDB.putDownloadArtist(info.gid, info.artistInfoList)
         }
     }
 
@@ -330,105 +639,95 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
     }
 
     suspend fun restoreDownload(galleryInfo: BaseGalleryInfo, dirname: String) {
-        val info = DownloadInfo(galleryInfo.asEntity(), dirname)
-        info.state = DownloadInfo.STATE_NONE
-
-        // Add to all download list and map
-        sortMutex.withLock {
-            allInfoList.insertWith(info, sortMode.comparator())
+        mutex.withLock {
+            val info = DownloadInfo(galleryInfo.asEntity(), dirname)
+            info.state = DownloadInfo.STATE_NONE
+            sortMutex.withLock { allInfoList.insertWith(info, sortMode.comparator()) }
+            mAllInfoMap[galleryInfo.gid] = info
+            EhDB.putDownloadInfo(info)
+            mutableNotifyFlow.emit(info)
         }
-        mAllInfoMap[galleryInfo.gid] = info
-
-        // Save to
-        EhDB.putDownloadInfo(info)
-
-        // Notify
-        mutableNotifyFlow.emit(info)
     }
 
     suspend fun stopDownload(gid: Long) {
-        val info = stopDownloadInternal(gid)
-        if (info != null) {
-            // Update listener
-            mutableNotifyFlow.emit(info)
-            // Ensure download
-            ensureDownload()
+        val queued = mutex.withLock {
+            val info = stopDownloadInternal(gid)
+            if (info != null) {
+                mutableNotifyFlow.emit(info)
+                ensureDownloadLocked()
+            } else null
         }
+        queued?.start()
     }
 
     suspend fun stopRangeDownload(gidList: LongArray) {
-        stopRangeDownloadInternal(gidList)
-
-        // Update listener
-        gidList.mapNotNull { mAllInfoMap[it] }.forEach {
-            mutableNotifyFlow.emit(it)
+        val queued = mutex.withLock {
+            stopRangeDownloadInternal(gidList)
+            for (info in gidList.mapNotNull { mAllInfoMap[it] }) mutableNotifyFlow.emit(info)
+            ensureDownloadLocked()
         }
-
-        // Ensure download
-        ensureDownload()
+        queued?.start()
     }
+
 
     suspend fun stopAllDownload() {
+        mutex.withLock { stopAllDownloadLocked() }
+    }
+
+    private suspend fun stopAllDownloadLocked() {
+        for (item in mWaitList) {
+            item.state = DownloadInfo.STATE_NONE
+            EhDB.putDownloadInfo(item)
+            mutableNotifyFlow.emit(item)
+        }
+        mWaitList.clear()
+        stopCurrentDownloadInternal()?.let { mutableNotifyFlow.emit(it) }
+    }
+
+    /** Removal uses the same serialized ownership guard as a range deletion, including active new tasks. */
+    suspend fun deleteDownload(gid: Long, deleteFiles: Boolean = false) = deleteRangeDownload(longArrayOf(gid), deleteFiles)
+
+
+    suspend fun deleteRangeDownload(gidList: LongArray, deleteFiles: Boolean = false) {
+        var removedFiles: List<DownloadInfo> = emptyList()
+        var next: Job? = null
         mutex.withLock {
-            // Stop all in wait list
-            for (info in mWaitList) {
-                info.state = DownloadInfo.STATE_NONE
-                // Update in DB
-                EhDB.putDownloadInfo(info)
-
-                // Notify
-                mutableNotifyFlow.emit(info)
-            }
-            mWaitList.clear()
-
-            // Stop current
-            val info = stopCurrentDownloadInternal()
-            info?.let { mutableNotifyFlow.emit(it) }
-        }
-    }
-
-    suspend fun deleteDownload(gid: Long, deleteFiles: Boolean = false) {
-        stopDownloadInternal(gid)
-        val info = mAllInfoMap[gid]
-        if (info != null) {
-            // Remove from DB
-            EhDB.removeDownloadInfo(info)
-
-            // Remove all list and map
-            sortMutex.withLock {
-                allInfoList.remove(info)
-            }
-            mAllInfoMap.remove(info.gid)
-
-            // Update listener
-            mutableNotifyFlow.emit(info)
-
-            // Ensure download
-            ensureDownload()
-
+            stopRangeDownloadInternal(gidList)
+            val list = gidList.mapNotNull { gid -> mAllInfoMap.remove(gid) }
             if (deleteFiles) {
-                info.downloadDir?.delete()
-                info.tempDownloadDir?.delete()
-                EhDB.removeDownloadDirname(info.gid)
+                removedFiles = list.filter { info ->
+                    // Only a valid single component under the selected local download root may be
+                    // recursively deleted. Never interpret an imported name as another path or URI.
+                    if (!TaskStorage.isSafeDirname(info.dirname)) return@filter false
+                    val exactName = info.dirname!!
+                    val dir = TaskStorage.dirOf(info, exactName)
+                    // Ownership is checked while removal is serialized. Keep the manager lock through
+                    // recursive deletion so a same-gid/same-dir retry cannot start and inherit an open
+                    // directory being removed by this older delete operation.
+                    dir.toString().startsWith('/') && withContext(Dispatchers.IO) {
+                        runCatching { !TaskStorage.hasNewTaskClaim(dir) }.getOrDefault(false)
+                    }
+                }
             }
+            EhDB.removeDownloadInfo(list)
+            sortMutex.withLock { allInfoList.removeAll(list.toSet()) }
+            list.forEach { mutableNotifyFlow.emit(it) }
+            if (removedFiles.isNotEmpty()) {
+                withContext(NonCancellable) {
+                    withContext(Dispatchers.IO) {
+                        for (info in removedFiles) {
+                            info.downloadDir?.delete()
+                            info.tempDownloadDir?.delete()
+                        }
+                    }
+                    for (info in removedFiles) {
+                        EhDB.removeDownloadDirname(info.gid)
+                    }
+                }
+            }
+            next = ensureDownloadLocked()
         }
-    }
-
-    suspend fun deleteRangeDownload(gidList: LongArray) {
-        stopRangeDownloadInternal(gidList)
-        val list = gidList.mapNotNull { gid ->
-            mAllInfoMap.remove(gid)
-        }
-        EhDB.removeDownloadInfo(list)
-        sortMutex.withLock {
-            allInfoList.removeAll(list.toSet())
-        }
-
-        // Update listener
-        list.forEach { mutableNotifyFlow.emit(it) }
-
-        // Ensure download
-        ensureDownload()
+        next?.start()
     }
 
     suspend fun sortDownloads(mode: SortMode) = sortMutex.withLock {
@@ -439,9 +738,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
         EhDB.clearProgressInfo()
     }.onFailure { logcat(it) }
 
-    // Update in DB
-    // Update listener
-    // No ensureDownload
+    // Caller holds the manager coroutine mutex. Update in DB and listener; no ensureDownload.
     private suspend fun stopDownloadInternal(gid: Long): DownloadInfo? {
         // Check current task
         if (mCurrentTask?.gid == gid) {
@@ -464,10 +761,34 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
         return null
     }
 
-    // Update in DB
-    // Update mDownloadListener
+    // Caller holds the manager coroutine mutex.
     private suspend fun stopCurrentDownloadInternal(): DownloadInfo? {
         val info = mCurrentTask
+        // New tasks have a separate coroutine; cancel it without touching the legacy SpiderQueen.
+        if (mCurrentNewJob != null || mCurrentNewExecutor != null) {
+            val job = mCurrentNewJob
+            if (job != null) {
+                // Never overwrite a still-retiring job for the same gid on a rapid pause/restart cycle.
+                val retiringId = nextRetiringId++
+                mRetiringNewJobs[retiringId] = job
+            }
+            mCurrentNewJob = null
+            mCurrentNewExecutor = null
+            mCurrentTask = null
+            mCurrentArchivePublished = false
+            // Retire this job's speed interval before cancelling it. Its pending async progress callbacks
+            // cannot land after a retry has started, and its old onNewTaskFinished no longer owns the queue.
+            mSpeedReminder.stop()
+            job?.cancel()
+            if (info != null) {
+                info.state = DownloadInfo.STATE_NONE
+                info.speed = 0
+                info.remaining = -1
+                EhDB.putDownloadInfo(info)
+                mDownloadListener?.onCancel(info)
+            }
+            return info
+        }
         val spider = mCurrentSpider
         // Release spider
         if (spider != null) {
@@ -491,8 +812,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
         return info
     }
 
-    // Update in DB
-    // Update mDownloadListener
+    // Caller holds the manager coroutine mutex.
     private suspend fun stopRangeDownloadInternal(gidList: LongArray) {
         // Two way
         if (gidList.size < mWaitList.size) {
@@ -645,74 +965,91 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
     val isIdle: Boolean
         get() = mCurrentTask == null && mWaitList.isEmpty()
 
+    // Legacy SpiderQueen callbacks are isolated from a new task; new tasks call the manager methods below
+    // directly, on the same coroutine after publishing their committed state.
+    // Legacy SpiderQueen events are accepted only while the same classic queen/current row still owns
+    // the queue. Locking the complete state read/update prevents stale paused events and callbacks racing
+    // with a new row. No manager lock is released here (apart from callback-owned metric locks).
+    private fun legacyActiveLocked(): Boolean =
+        mCurrentTask != null && mCurrentSpider != null && mCurrentNewJob == null && mCurrentNewExecutor == null
+
     override fun onGetPages(pages: Int) {
         launch {
-            mCurrentTask?.let { info ->
+            mutex.withLock {
+                if (!legacyActiveLocked()) return@withLock
+                val info = mCurrentTask ?: return@withLock
                 info.total = pages
                 mutableNotifyFlow.emit(info)
-            } ?: logcat(TAG, LogPriority.ERROR) { "Current task is null, but it should not be" }
+            }
         }
     }
 
     override fun onFatal(error: FatalException) {
+        // Preserve the classic global stop/notification only for a still-active classic download.
+        // A new task uses its own local fatal notification and never enters this branch.
         launch {
-            mDownloadListener?.onFatal(error)
-            stopAllDownload()
+            mutex.withLock {
+                if (!legacyActiveLocked()) return@withLock
+                mDownloadListener?.onFatal(error)
+                stopAllDownloadLocked()
+            }
         }
     }
 
-    override fun onPageDownload(
-        index: Int,
-        contentLength: Long,
-        receivedSize: Long,
-        bytesRead: Int,
-    ) {
+    override fun onPageDownload(index: Int, contentLength: Long, receivedSize: Long, bytesRead: Int) {
+        // Capture the generation at callback receipt, then verify both ownership and generation under
+        // the manager lock. Pending old callbacks must not reach a successor's statistics.
+        val token = mSpeedReminder.activeToken() ?: return
         launch {
-            mSpeedReminder.onDownload(index, contentLength, receivedSize, bytesRead)
+            mutex.withLock {
+                if (!legacyActiveLocked() || !mSpeedReminder.isActive(token)) return@withLock
+                mSpeedReminder.record(token, index, contentLength, receivedSize, bytesRead)
+            }
         }
     }
 
     override fun onPageSuccess(index: Int, finished: Int, downloaded: Int, total: Int) {
         launch {
-            mSpeedReminder.onDone(index)
-            mCurrentTask?.let { info ->
+            mutex.withLock {
+                if (!legacyActiveLocked()) return@withLock
+                val info = mCurrentTask ?: return@withLock
+                mSpeedReminder.activeToken()?.let { token -> mSpeedReminder.done(token, index) }
                 info.finished = finished
                 info.downloaded = downloaded
                 info.total = total
                 mDownloadListener?.onDownload(info)
                 mutableNotifyFlow.emit(info)
-            } ?: logcat(TAG, LogPriority.ERROR) { "Current task is null, but it should not be" }
+            }
         }
     }
 
-    override fun onPageFailure(
-        index: Int,
-        error: String?,
-        finished: Int,
-        downloaded: Int,
-        total: Int,
-    ) {
+    override fun onPageFailure(index: Int, error: String?, finished: Int, downloaded: Int, total: Int) {
         launch {
-            mSpeedReminder.onDone(index)
-            mCurrentTask?.let { info ->
+            mutex.withLock {
+                if (!legacyActiveLocked()) return@withLock
+                val info = mCurrentTask ?: return@withLock
+                mSpeedReminder.activeToken()?.let { token -> mSpeedReminder.done(token, index) }
                 info.finished = finished
                 info.downloaded = downloaded
                 info.total = total
                 mutableNotifyFlow.emit(info)
-            } ?: logcat(TAG, LogPriority.ERROR) { "Current task is null, but it should not be" }
+            }
         }
     }
 
     override fun onFinish(finished: Int, downloaded: Int, total: Int, failed: Boolean) {
         launch {
-            mSpeedReminder.onFinish()
-            mCurrentSpider?.let { spider ->
+            var next: Job? = null
+            mutex.withLock {
+                if (!legacyActiveLocked()) return@withLock
+                val info = mCurrentTask ?: return@withLock
+                val spider = mCurrentSpider
                 mCurrentSpider = null
-                spider.removeOnSpiderListener(DownloadManager)
-                SpiderQueen.releaseSpiderQueen(spider, SpiderQueen.MODE_DOWNLOAD)
-            }
-            mCurrentTask?.let { info ->
                 mCurrentTask = null
+                if (spider != null) {
+                    spider.removeOnSpiderListener(DownloadManager)
+                    SpiderQueen.releaseSpiderQueen(spider, SpiderQueen.MODE_DOWNLOAD)
+                }
                 mSpeedReminder.stop()
                 info.finished = finished
                 info.downloaded = downloaded
@@ -722,8 +1059,9 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
                 EhDB.putDownloadInfo(info)
                 mDownloadListener?.onFinish(info)
                 mutableNotifyFlow.emit(info)
-                ensureDownload()
-            } ?: logcat(TAG, LogPriority.ERROR) { "Current task is null, but it should not be" }
+                next = ensureDownloadLocked()
+            }
+            next?.start()
         }
     }
 
@@ -754,7 +1092,12 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
         fun onCancel(info: DownloadInfo)
     }
 
+    private data class MetricsToken(val owner: Job)
+
     private val mSpeedReminder = object {
+        // Async metrics callbacks are admitted only for the interval that scheduled them.
+        @Volatile
+        private var interval: Job? = null
         private val contentLengthMap = SparseLongArray()
         private val receivedSizeMap = SparseLongArray()
         private val tracker = SpeedTracker()
@@ -762,30 +1105,53 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
         private var currentJob: Job? = null
         fun start() {
             if (currentJob == null) {
-                currentJob = launch {
-                    tracker.speedFlow().collect(::updateSpeed)
+                lateinit var token: MetricsToken
+                token = MetricsToken(launch(start = CoroutineStart.LAZY) {
+                    tracker.speedFlow().collect { speed -> updateSpeed(token, speed) }
+                })
+                interval = token.owner
+                currentJob = token.owner
+                token.owner.start()
+            }
+        }
+
+        // Called while holding the manager mutex. Never join the old interval here: its updateSpeed
+        // may be waiting for this same mutex. Cancellation plus a generation check prevents late
+        // ticks, and resetting under the metrics/tracker locks makes the next run start clean.
+        suspend fun stop() {
+            withContext(NonCancellable) {
+                val owner = interval ?: currentJob
+                interval = null
+                currentJob = null
+                owner?.cancel()
+                mutex.withLock {
+                    contentLengthMap.clear()
+                    receivedSizeMap.clear()
+                    tracker.reset()
                 }
             }
         }
 
-        suspend fun stop() {
-            tracker.reset()
+        fun activeToken(): MetricsToken? = interval?.let { owner -> if (owner.isActive) MetricsToken(owner) else null }
+        fun isActive(token: MetricsToken): Boolean = interval === token.owner && token.owner.isActive
+        // Caller holds the manager coroutine mutex: token check, map edits and samples share the same transaction.
+        suspend fun record(token: MetricsToken, index: Int, contentLength: Long, received: Long, bytes: Int) {
+            if (!isActive(token)) return
             mutex.withLock {
-                contentLengthMap.clear()
-                receivedSizeMap.clear()
-            }
-            currentJob?.cancel()
-            currentJob = null
-        }
-
-        suspend fun onDownload(index: Int, contentLength: Long, receivedSize: Long, bytesRead: Int) {
-            mutex.withLock {
+                if (!isActive(token)) return@withLock
                 contentLengthMap.put(index, contentLength)
-                receivedSizeMap.put(index, receivedSize)
+                receivedSizeMap.put(index, received)
+                tracker.track(bytes)
             }
-            tracker.track(bytesRead)
         }
-
+        suspend fun done(token: MetricsToken, index: Int) {
+            if (!isActive(token)) return
+            mutex.withLock {
+                if (!isActive(token)) return@withLock
+                contentLengthMap.delete(index)
+                receivedSizeMap.delete(index)
+            }
+        }
         suspend fun onDone(index: Int) {
             mutex.withLock {
                 contentLengthMap.delete(index)
@@ -800,15 +1166,20 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
             }
         }
 
-        private suspend fun updateSpeed(speed: Long) {
-            mCurrentTask?.let { info ->
+        private suspend fun updateSpeed(token: MetricsToken, speed: Long) {
+            // Check the generation and ownership under the same manager lock. Stopping clears the token
+            // for both classic and new tasks, so a paused run cannot write a tick into its successor.
+            var update: DownloadInfo? = null
+            // This object also has its own metrics lock. The ownership/generation check must take the
+            // enclosing DownloadManager lock explicitly, never the shadowing metrics lock.
+            this@DownloadManager.mutex.withLock {
+                if (!isActive(token)) return@withLock
+                val info = mCurrentTask ?: return@withLock
                 info.speed = speed
-
-                // Calculate remaining
                 if (info.total <= 0) {
                     info.remaining = -1
                 } else if (speed == 0L) {
-                    info.remaining = 300L * 24L * 60L * 60L * 1000L // 300 days
+                    info.remaining = 300L * 24L * 60L * 60L * 1000L
                 } else {
                     var downloadingCount = 0
                     var downloadingContentLengthSum = 0L
@@ -827,6 +1198,9 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
                         info.remaining = totalSize / speed * 1000
                     }
                 }
+                update = info
+            }
+            update?.let { info ->
                 mDownloadListener?.onDownload(info)
                 mutableNotifyFlow.emit(info)
             }
@@ -859,6 +1233,14 @@ var downloadLocation: Path
             downloadFragment = encodedFragment
         }
     }
+
+/** A persisted row whose directory already carries new-task ownership, including idle rows. */
+suspend fun DownloadInfo.isNewDownloadTask(): Boolean {
+    val dirname = dirname ?: return false
+    return withContext(Dispatchers.IO) {
+        runCatching { TaskStorage.hasNewTaskClaim(downloadLocation / dirname) }.getOrDefault(false)
+    }
+}
 
 val DownloadInfo.downloadDir get() = dirname?.let { downloadLocation / it }
 val DownloadInfo.archiveFile get() = downloadDir?.run { find("$gid.cbz") ?: find("$gid.zip") }

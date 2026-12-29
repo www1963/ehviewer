@@ -74,7 +74,9 @@ import com.hippo.ehviewer.gallery.PageStatus
 import com.hippo.ehviewer.gallery.status
 import com.hippo.ehviewer.gallery.unblock
 import com.hippo.ehviewer.gallery.useArchivePageLoader
+import com.hippo.ehviewer.spider.TaskStorage
 import com.hippo.ehviewer.gallery.useEhPageLoader
+import com.hippo.ehviewer.gallery.useNewTaskLoosePageLoader
 import com.hippo.ehviewer.ui.MainActivity
 import com.hippo.ehviewer.ui.Screen
 import com.hippo.ehviewer.ui.theme.EhTheme
@@ -379,14 +381,29 @@ fun ReaderScreen(pageLoader: PageLoader, info: BaseGalleryInfo?) {
 context(_: Context, _: DialogState, nav: DestinationsNavigator)
 suspend inline fun <T> usePageLoader(args: ReaderScreenArgs, crossinline block: suspend (PageLoader) -> T) = when (args) {
     is ReaderScreenArgs.Gallery -> {
-        val info = args.info
-        val page = args.page.takeUnless { it == -1 } ?: EhDB.getReadProgress(info.gid)
-        val archive = DownloadManager.getDownloadInfo(info.gid)?.archiveFile
+        val requested = args.info
+        val page = args.page.takeUnless { it == -1 } ?: EhDB.getReadProgress(requested.gid)
+        val downloadInfo = DownloadManager.getDownloadInfo(requested.gid)
+        // The persisted download row is the canonical gallery identity (token included). Detail-page
+        // arguments may be stale or offline fallbacks; use them only when no download row exists.
+        val info = downloadInfo ?: requested
+        // Prefer an existing final archive. This only selects a reader: finding a file does not promote
+        // or mutate any task, and an unreadable archive is reported by the archive reader rather than silently ignored.
+        val archive = downloadInfo?.archiveFile
         if (archive != null) {
             useArchivePageLoader(archive, info, page, info.hasAds, { error("Managed Archive have password???") }, block)
-        } else {
-            useEhPageLoader(info, page, block)
+            return
         }
+        val newTask = downloadInfo?.let { current -> current.dirname?.let { name -> TaskStorage.readOnlyOwnedTask(info, name) } }
+            // A valid META row may have zero pages and no committed files yet. PageLoader requires a
+            // non-empty page range, so that row keeps using the ordinary reader rather than a loose loader.
+            ?.takeIf { it.pages > 0 }
+        if (newTask != null) {
+            // No final archive exists: read only the committed loose pages of the validated new task.
+            useNewTaskLoosePageLoader(info, page, newTask, block)
+            return
+        }
+        useEhPageLoader(info, page, block)
     }
     is ReaderScreenArgs.Archive -> useArchivePageLoader(
         args.path.toPath(),
