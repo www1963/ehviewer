@@ -64,7 +64,7 @@ internal object NewDownloadWriter {
                     throw e
                 }
                 // AutoCloseOutputStream takes ownership of pfd, including when the body acquisition fails.
-                android.os.ParcelFileDescriptor.AutoCloseOutputStream(pfd).use { out ->
+                android.os.ParcelFileDescriptor.AutoCloseOutputStream(pfd).use<Unit> { out ->
                     val opened: android.system.StructStat = owned ?: error("Missing staging identity")
                     require((opened.st_mode and android.system.OsConstants.S_IFMT) == android.system.OsConstants.S_IFREG) { "Staging entry is not a regular file" }
                     stat = opened
@@ -77,7 +77,7 @@ internal object NewDownloadWriter {
                         out.write(buffer, 0, n)
                     }
                     out.flush()
-                    out.FD.sync()
+                    out.getFD().sync()
                 }
                 val size = temp.metadataOrNull()?.size ?: error("Missing temporary image")
                 require(size > 0 && stat?.st_size == size) { "Empty or changing temporary image" }
@@ -101,7 +101,7 @@ internal object NewDownloadWriter {
                 val owned = stat
                 if (file != null) runCatching {
                     if (owned != null) TaskStorage.unlinkOwnedAlias(file, owned.st_dev, owned.st_ino)
-                    else if (file.exists()) android.system.Os.unlink(file.toString())
+                    else if (file.exists()) android.system.Os.remove(file.toString())
                 }.onFailure { logcat(TAG, it) }
                 // O_CREAT|O_EXCL succeeded for this random name before fstat; clean our newly created
                 // empty entry even when fstat itself failed. Existing names can never reach here.

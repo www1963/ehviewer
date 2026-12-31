@@ -30,6 +30,10 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okio.Path
 
+/** Durable stages of a new task. The task owns this type so its serializer always sees the same enum. */
+@Serializable
+internal enum class Phase { META, IMAGES, PACKING, RELEASING, COMPLETE }
+
 /** Ordinary unpacked image names and actual formats. Kept independent of the CBZ choice. */
 @Serializable
 internal data class PageFileInfo(
@@ -79,9 +83,6 @@ internal data class NewDownloadTask(
 internal data class PreparedMetadata(val pages: Int, val sha1: String)
 
 internal object TaskStorage {
-    @Serializable
-    enum class Phase { META, IMAGES, PACKING, RELEASING, COMPLETE }
-
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = false }
     const val FILE_NAME = ".ehviewer-task"
     private val COMMITTED_EXTENSIONS = listOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "ico", "wbmp")
@@ -119,7 +120,7 @@ internal object TaskStorage {
     /** Remove only our own old staging pathname after the target hard link committed. */
     fun unlinkStagingAlias(staging: Path) {
         requireOwnedLocalDirectory(requireNotNull(staging.parent) { "Staging alias has no parent" })
-        android.system.Os.unlink(staging.toString())
+        android.system.Os.remove(staging.toString())
     }
 
     fun publishLocalExclusive(source: Path, target: Path) {
@@ -132,7 +133,7 @@ internal object TaskStorage {
         requireOwnedLocalDirectory(requireNotNull(path.parent) { "Staging alias has no parent" })
         val now = android.system.Os.stat(path.toString())
         if (now.st_dev == device && now.st_ino == inode && (now.st_mode and android.system.OsConstants.S_IFMT) == android.system.OsConstants.S_IFREG) {
-            android.system.Os.unlink(path.toString())
+            android.system.Os.remove(path.toString())
         }
     }
 
@@ -221,13 +222,13 @@ internal object TaskStorage {
             }
             val current = android.system.Os.stat(original.toString())
             require(current.st_dev == before.st_dev && current.st_ino == before.st_ino && isRegular(current) && current.st_nlink == 2L) { "Source path changed before unlinking: $fileName" }
-            android.system.Os.unlink(original.toString())
+            android.system.Os.remove(original.toString())
             val ownedPin = pinToClean ?: error("Missing private release link")
             val pin = android.system.Os.stat(ownedPin.toString())
             require(isRegular(pin) && pin.st_dev == before.st_dev && pin.st_ino == before.st_ino && pin.st_nlink == 1L && pin.st_size == before.st_size) { "Source changed during deletion; retained the verified inode at the private name" }
             // This strict private name owns the last link to the verified bytes. Deleting it finishes
             // source release. If interrupted before this point, the named pin is recovered next time.
-            android.system.Os.unlink(ownedPin.toString())
+            android.system.Os.remove(ownedPin.toString())
             pinToClean = null
         } finally {
             val pin = pinToClean
@@ -238,7 +239,7 @@ internal object TaskStorage {
             // task bookkeeping owns it after verifying its strict name and inode.
             if (createdThisAttempt && pin != null && dev != null && ino != null) runCatching {
                 val stat = android.system.Os.stat(pin.toString())
-                if (isRegular(stat) && stat.st_dev == dev && stat.st_ino == ino) android.system.Os.unlink(pin.toString())
+                if (isRegular(stat) && stat.st_dev == dev && stat.st_ino == ino) android.system.Os.remove(pin.toString())
             }.onFailure { logcat(TAG, it) }
             android.system.Os.close(opened)
         }
@@ -473,7 +474,7 @@ internal object TaskStorage {
                 posted = ParserUtils.formatDate(response.posted * 1000)
                 rating = response.rating
                 simpleTags = response.tags
-                pages = response.pages
+                this.pages = response.pages
                 generateSLang()
             }
         }

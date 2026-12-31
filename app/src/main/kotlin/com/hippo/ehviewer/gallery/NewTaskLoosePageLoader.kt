@@ -24,7 +24,7 @@ import moe.tarsin.kt.install
 import okio.Path
 
 /** Read-only unpacked-page view of a validated task snapshot. No page requests or manifest writes occur. */
-suspend inline fun <T> useNewTaskLoosePageLoader(info: GalleryInfo, startPage: Int, task: NewDownloadTask, crossinline block: suspend (PageLoader) -> T): T = autoCloseScope {
+internal suspend fun <T> useNewTaskLoosePageLoader(info: GalleryInfo, startPage: Int, task: NewDownloadTask, block: suspend (PageLoader) -> T): T = autoCloseScope {
     // PageLoader needs a real CoroutineScope receiver, as provided by the existing archive/legacy
     // loaders. The outer scope owns closure; the inner scope bounds all opened page resources.
     coroutineScope {

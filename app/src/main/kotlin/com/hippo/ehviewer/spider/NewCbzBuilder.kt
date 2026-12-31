@@ -23,7 +23,7 @@ import okio.Path
 /** New-task-only verified CBZ writer. The old SpiderDen/libarchive batch path is unchanged. */
 internal class NewCbzBuilder(private val dir: Path, private val task: NewDownloadTask) {
     suspend fun buildAndPublish(): NewDownloadTask {
-        require(task.phase == TaskStorage.Phase.PACKING && task.archiveRequested && !task.archivePublished && !task.ownArchive) { "Unexpected archive state" }
+        require(task.phase == Phase.PACKING && task.archiveRequested && !task.archivePublished && !task.ownArchive) { "Unexpected archive state" }
         val final = dir / "${task.gid}.cbz"
         require(!final.exists() && !(dir / "${task.gid}.zip").exists()) { "An archive already occupies this gallery directory; nothing was overwritten" }
         val temp = dir / TaskStorage.archiveTemporaryName(task.gid, UUID.randomUUID().toString())
@@ -90,7 +90,7 @@ internal class NewCbzBuilder(private val dir: Path, private val task: NewDownloa
                 val confirmed = withIOContext {
                     val current = TaskStorage.load(dir) ?: stored
                     val reconciled = TaskStorage.reconcilePending(dir, current)
-                    if (reconciled.phase == TaskStorage.Phase.RELEASING) return@withIOContext reconciled
+                    if (reconciled.phase == Phase.RELEASING) return@withIOContext reconciled
                     val latest = TaskStorage.load(dir) ?: reconciled
                     TaskStorage.save(dir, latest.copy(error = "Final archive link was not confirmed; sources and XML were retained"))
                     null
@@ -104,7 +104,7 @@ internal class NewCbzBuilder(private val dir: Path, private val task: NewDownloa
             val stagingStat = ownedStat ?: error("Missing staging inode identity")
             check(finalStat.st_dev == stagingStat.st_dev && finalStat.st_ino == stagingStat.st_ino && finalStat.st_size > 0) { "Published name does not match the staging inode" }
             val recovered = withIOContext { TaskStorage.reconcilePending(dir, stored) }
-            check(recovered.archivePublished && recovered.ownArchive && recovered.phase == TaskStorage.Phase.RELEASING) { "Archive publication was not confirmed" }
+            check(recovered.archivePublished && recovered.ownArchive && recovered.phase == Phase.RELEASING) { "Archive publication was not confirmed" }
             return recovered
         } catch (e: CancellationException) {
             throw e
@@ -119,7 +119,7 @@ internal class NewCbzBuilder(private val dir: Path, private val task: NewDownloa
             if (own != null) runCatching { withIOContext {
                 TaskStorage.unlinkOwnedAlias(temp, own.st_dev, own.st_ino)
             } }.onFailure { logcat(TAG, it) }
-            if (ownTempCreated && own == null) runCatching { withIOContext { if (Os.stat(temp.toString()).st_mode != 0) Os.unlink(temp.toString()) } }.onFailure { logcat(TAG, it) }
+            if (ownTempCreated && own == null) runCatching { withIOContext { if (Os.stat(temp.toString()).st_mode != 0) Os.remove(temp.toString()) } }.onFailure { logcat(TAG, it) }
         }
     }
 

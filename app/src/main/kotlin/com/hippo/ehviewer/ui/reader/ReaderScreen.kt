@@ -379,7 +379,7 @@ fun ReaderScreen(pageLoader: PageLoader, info: BaseGalleryInfo?) {
 }
 
 context(_: Context, _: DialogState, nav: DestinationsNavigator)
-suspend inline fun <T> usePageLoader(args: ReaderScreenArgs, crossinline block: suspend (PageLoader) -> T) = when (args) {
+suspend fun <T> usePageLoader(args: ReaderScreenArgs, block: suspend (PageLoader) -> T): T = when (args) {
     is ReaderScreenArgs.Gallery -> {
         val requested = args.info
         val page = args.page.takeUnless { it == -1 } ?: EhDB.getReadProgress(requested.gid)
@@ -392,18 +392,18 @@ suspend inline fun <T> usePageLoader(args: ReaderScreenArgs, crossinline block: 
         val archive = downloadInfo?.archiveFile
         if (archive != null) {
             useArchivePageLoader(archive, info, page, info.hasAds, { error("Managed Archive have password???") }, block)
-            return
+        } else {
+            val newTask = downloadInfo?.let { current -> current.dirname?.let { name -> TaskStorage.readOnlyOwnedTask(info, name) } }
+                // A valid META row may have zero pages and no committed files yet. PageLoader requires a
+                // non-empty page range, so that row keeps using the ordinary reader rather than a loose loader.
+                ?.takeIf { it.pages > 0 }
+            if (newTask != null) {
+                // No final archive exists: read only the committed loose pages of the validated new task.
+                useNewTaskLoosePageLoader(info, page, newTask, block)
+            } else {
+                useEhPageLoader(info, page, block)
+            }
         }
-        val newTask = downloadInfo?.let { current -> current.dirname?.let { name -> TaskStorage.readOnlyOwnedTask(info, name) } }
-            // A valid META row may have zero pages and no committed files yet. PageLoader requires a
-            // non-empty page range, so that row keeps using the ordinary reader rather than a loose loader.
-            ?.takeIf { it.pages > 0 }
-        if (newTask != null) {
-            // No final archive exists: read only the committed loose pages of the validated new task.
-            useNewTaskLoosePageLoader(info, page, newTask, block)
-            return
-        }
-        useEhPageLoader(info, page, block)
     }
     is ReaderScreenArgs.Archive -> useArchivePageLoader(
         args.path.toPath(),

@@ -335,7 +335,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
                     // reconciled as ours. Passing that proof separately lets a post-publication
                     // cleanup/bookkeeping problem remain a successful download, while a builder
                     // failure (whose flags stay false) is reported as failed.
-                    val snapshot = latestSnapshot()
+                    val snapshot = created.latestSnapshot()
                     val archivePublished = snapshot.archivePublished && snapshot.ownArchive && snapshot.archiveRequested && snapshot.committed.size == snapshot.pages
                     // A manifest publication flag with a failure can mean final archive identity
                     // was not confirmed. Only an already verified archive reported without failure is
@@ -508,6 +508,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
         if (existing != null) {
             if (existing.state == DownloadInfo.STATE_WAIT) return null
             existing.state = DownloadInfo.STATE_WAIT
+            existing.error = null
             mWaitList.add(existing)
             EhDB.putDownloadInfo(existing)
             mutableNotifyFlow.emit(existing)
@@ -518,6 +519,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
         val info = DownloadInfo(galleryInfo.asEntity(), dirname)
         info.label = label
         info.state = DownloadInfo.STATE_WAIT
+        info.error = null
         // Reserve the durable META manifest now, while the row is being created and before it is
         // persisted or queued. The original CBZ choice is captured here even if dispatch is delayed
         // or the process stops before dequeue. Existing legacy files are never claimed.
@@ -565,6 +567,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
             if (updateList.isEmpty()) return@withLock null
             for (item in updateList) {
                 item.state = DownloadInfo.STATE_WAIT
+                item.error = null
                 EhDB.putDownloadInfo(item)
                 mutableNotifyFlow.emit(item)
             }
@@ -600,6 +603,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
             if (updateList.isEmpty()) return@withLock null
             for (item in updateList) {
                 item.state = DownloadInfo.STATE_WAIT
+                item.error = null
                 EhDB.putDownloadInfo(item)
                 mutableNotifyFlow.emit(item)
             }
@@ -781,6 +785,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
             mSpeedReminder.stop()
             job?.cancel()
             if (info != null) {
+                info.error = null
                 info.state = DownloadInfo.STATE_NONE
                 info.speed = 0
                 info.remaining = -1

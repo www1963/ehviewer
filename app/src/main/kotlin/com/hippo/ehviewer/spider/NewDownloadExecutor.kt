@@ -16,7 +16,6 @@ import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.client.exception.FatalException
 import com.hippo.ehviewer.client.exception.QuotaExceededException
 import com.hippo.ehviewer.download.DownloadManager
-import com.hippo.ehviewer.spider.TaskStorage.Phase
 import com.hippo.ehviewer.util.displayString
 import com.hippo.ehviewer.util.sha1
 import java.util.concurrent.ConcurrentHashMap
@@ -74,23 +73,25 @@ internal class NewDownloadExecutor(private val info: DownloadInfo, private val l
         val loaded = TaskStorage.load(directory) ?: error("Task manifest disappeared")
         require(loaded.gid == gid && loaded.token == token && loaded.dirname == info.dirname) { "Task manifest belongs to another gallery" }
         val recovered = TaskStorage.reconcilePending(directory, loaded)
-        // reconcilePending persisted the new state. If a page rename completed, now record it.
-        if (recovered.committed.size > loaded.committed.size) {
+        val updated = if (recovered.committed.size > loaded.committed.size) {
             val indexAfter = recovered.committed.keys.first { it !in loaded.committed.keys }
             val page = recovered.committed[indexAfter]!!
-            // This is a fresh page rename, not a hash pass. Count only after the restored target is checked.
-            val updated = recovered.copy(committed = index.record(indexAfter, page))
-            TaskStorage.save(directory, updated)
-            synchronized(stateLock) {
-                task = updated
+            // Fresh page recovery: the target was checked by reconciliation before it is indexed.
+            val indexed = recovered.copy(committed = index.record(indexAfter, page))
+            TaskStorage.save(directory, indexed)
+            indexed
+        } else recovered
+        // Publish the snapshot only after IO and persistence finish. No suspension or persistent
+        // reconciliation may happen while holding this JVM monitor.
+        synchronized(stateLock) {
+            task = updated
+            if (recovered.committed.size > loaded.committed.size) {
                 info.finished = updated.committed.size
                 info.downloaded = updated.committed.size
                 info.total = updated.pages
             }
-            return updated
         }
-        synchronized(stateLock) { task = recovered }
-        recovered
+        updated
     }
 
     /** Only first creation captures the switch; retries keep the original task's scope. */
@@ -458,7 +459,10 @@ internal class NewDownloadExecutor(private val info: DownloadInfo, private val l
             val persisted = runCatching { reloadUnlocked() }.getOrElse { actual }
             if (persisted.archivePublished && persisted.ownArchive) {
                 runCatching { writeUnlocked(persisted.copy(error = why.displayString())) }.onFailure { logcat(TAG, it) }
-                synchronized(stateLock) { task = runCatching { reloadUnlocked() }.getOrDefault(persisted) }
+                // Reload is suspending and belongs outside the in-memory monitor. Publish the freshly
+                // observed record without changing the already-confirmed archive success or its sources.
+                val recorded = runCatching { reloadUnlocked() }.getOrDefault(persisted)
+                synchronized(stateLock) { task = recorded }
             }
             completeIfNeeded(persisted)
             return null

@@ -82,6 +82,10 @@ data class DownloadInfo(
     val downloadInfo: DownloadEntity = DownloadEntity(galleryInfo.gid),
 ) : GalleryInfo by galleryInfo, AbstractDownloadInfo by downloadInfo {
 
+    /** Runtime failure detail for UI/in-process callers; it is not persisted in the download row. */
+    @Ignore
+    var error: String? = null
+
     companion object {
         const val STATE_INVALID = -1
         const val STATE_NONE = 0
