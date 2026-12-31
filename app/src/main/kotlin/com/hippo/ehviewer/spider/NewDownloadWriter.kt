@@ -64,7 +64,7 @@ internal object NewDownloadWriter {
                     throw e
                 }
                 // AutoCloseOutputStream takes ownership of pfd, including when the body acquisition fails.
-                android.os.ParcelFileDescriptor.AutoCloseOutputStream(pfd).use<Unit> { out ->
+                android.os.ParcelFileDescriptor.AutoCloseOutputStream(pfd).use { out ->
                     val opened: android.system.StructStat = owned ?: error("Missing staging identity")
                     require((opened.st_mode and android.system.OsConstants.S_IFMT) == android.system.OsConstants.S_IFREG) { "Staging entry is not a regular file" }
                     stat = opened
